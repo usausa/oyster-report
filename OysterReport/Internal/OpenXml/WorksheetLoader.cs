@@ -238,6 +238,7 @@ internal sealed class WorksheetLoader
         var type = cell.DataType?.Value;
         string? rawValue = null;
         object? typedValue = null;
+        ExcelFormattedText? formatted = null;
         var kind = CellValueKind.Blank;
 
         if (type == CellValues.SharedString)
@@ -266,7 +267,7 @@ internal sealed class WorksheetLoader
         {
             var v = cell.CellValue?.Text;
             typedValue = v == "1";
-            rawValue = typedValue.ToString();
+            rawValue = v == "1" ? "TRUE" : "FALSE";
             kind = CellValueKind.Boolean;
         }
         else if (type == CellValues.Error)
@@ -282,9 +283,9 @@ internal sealed class WorksheetLoader
             {
                 typedValue = d;
                 rawValue = num;
-                var xf = GetXf(styleIndex);
-                var fmtCode = styles.ResolveNumberFormat(xf.NumFmtId);
-                if (ExcelFormatCode.IsDateTime(fmtCode))
+                var formatCode = styles.GetFormatCode(GetXf(styleIndex).NumFmtId);
+                formatted = formatCode.Format(d, date1904);
+                if (formatCode.IsDateTime)
                 {
                     kind = CellValueKind.DateTime;
                     try
@@ -306,30 +307,18 @@ internal sealed class WorksheetLoader
 
         if ((rawValue is null) && (cell.CellValue is null))
         {
-            return new RawCell(row, col, styleIndex, CellValueKind.Blank, string.Empty, string.Empty);
+            return new RawCell(row, col, styleIndex, BlankCellValue, string.Empty);
         }
 
-        var displayText = ComputeDisplayText(typedValue, kind, styleIndex);
-        return new RawCell(row, col, styleIndex, kind, typedValue, displayText);
-    }
-
-    private string ComputeDisplayText(object? value, CellValueKind kind, int styleIndex)
-    {
-        if (value is null)
+        var text = formatted ?? kind switch
         {
-            return string.Empty;
-        }
-
-        var xf = GetXf(styleIndex);
-        var fmtCode = styles.ResolveNumberFormat(xf.NumFmtId);
-
-        return kind switch
-        {
-            CellValueKind.Number when value is double d => ExcelFormatCode.Format(d, fmtCode),
-            CellValueKind.DateTime when value is DateTime dt => ExcelFormatCode.Format(dt.ToOADate(), fmtCode),
-            CellValueKind.Boolean when value is bool b => b ? "TRUE" : "FALSE",
-            _ => value.ToString() ?? string.Empty
+            CellValueKind.Text or CellValueKind.Boolean => styles.GetFormatCode(GetXf(styleIndex).NumFmtId).Format(rawValue!),
+            _ => new ExcelFormattedText(rawValue ?? string.Empty, default)
         };
+        var value = kind == CellValueKind.Blank
+            ? BlankCellValue
+            : new ReportCellValue { Kind = kind, RawValue = typedValue, TextColor = text.Color };
+        return new RawCell(row, col, styleIndex, value, text.Text);
     }
 
     private CellXfEntry GetXf(int index)
@@ -540,9 +529,7 @@ internal sealed class WorksheetLoader
         {
             Row = raw.Row,
             Column = raw.Column,
-            Value = raw.Kind == CellValueKind.Blank
-                ? BlankCellValue
-                : new ReportCellValue { Kind = raw.Kind, RawValue = raw.TypedValue },
+            Value = raw.Value,
             DisplayText = raw.DisplayText,
             Style = GetOrBuildStyle(raw.StyleIndex)
         };
@@ -785,7 +772,7 @@ internal sealed class WorksheetLoader
     }
 
     // ReSharper disable NotAccessedPositionalProperty.Local
-    private sealed record RawCell(int Row, int Column, int StyleIndex, CellValueKind Kind, object? TypedValue, string DisplayText);
+    private sealed record RawCell(int Row, int Column, int StyleIndex, ReportCellValue Value, string DisplayText);
 
     private sealed record RowInfo(int Index, double Height, bool Hidden, int OutlineLevel);
 

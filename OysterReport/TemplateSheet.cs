@@ -218,7 +218,8 @@ public sealed class TemplateSheet
         cell.Value = new ReportCellValue
         {
             Kind = CellValueKind.Text,
-            RawValue = value
+            RawValue = value,
+            TextColor = cell.Value.Kind == CellValueKind.Text ? cell.Value.TextColor : default
         };
         cell.DisplayText = value;
     }

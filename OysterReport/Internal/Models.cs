@@ -72,6 +72,8 @@ internal sealed record ReportCellValue
     // [MEMO]: Use the typed source value when adding value-aware formatting or placeholder features.
     public object? RawValue { get; init; }
 
+    public ArgbColor TextColor { get; init; }
+
     // RawValue is boxed primitive / string / DateTime / TimeSpan — all immutable, so shared reference is safe.
     public ReportCellValue DeepClone() => this with { };
 }

@@ -29,8 +29,8 @@ public sealed record ReportRenderOption
         "DejaVu Sans"
     ];
 
-    // Culture used to format header/footer dates and times (&D, &T); null uses the current culture
-    public CultureInfo? HeaderFooterCulture { get; set; }
+    // Culture used for built-in number formats and header/footer dates and times (&D, &T); null uses the current culture
+    public CultureInfo? Culture { get; set; }
 
     // Clock for header/footer dates and times (&D, &T) and the PDF creation date
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;

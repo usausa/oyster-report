@@ -27,6 +27,8 @@ internal sealed class ColorResolver
         this.themeColors = themeColors;
     }
 
+    public static ArgbColor GetIndexedColor(int index) => new(IndexedPalette[index]);
+
     public bool TryGetThemeColor(int index, out ArgbColor color)
     {
         if ((uint)index >= (uint)themeColors.Length)

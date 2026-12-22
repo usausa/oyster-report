@@ -1,6 +1,7 @@
 namespace OysterReport.Internal.OpenXml;
 
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO.Packaging;
 using System.Xml;
 
@@ -60,7 +61,7 @@ internal static class OpenXmlLoader
     private static ReportWorkbook Build(SpreadsheetDocument doc, ReportRenderOption renderOption, string fileName)
     {
         var workbookPart = doc.WorkbookPart ?? throw new InvalidOperationException("Workbook part missing.");
-        var styles = StyleCatalog.Load(workbookPart);
+        var styles = StyleCatalog.Load(workbookPart, renderOption.Culture ?? CultureInfo.CurrentCulture);
         var sharedStrings = SharedStringCatalog.Load(workbookPart.SharedStringTablePart);
         var measurementProfile = CreateMeasurementProfile(styles, renderOption);
         var printAreas = ReadPrintAreas(workbookPart);

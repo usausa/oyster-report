@@ -35,6 +35,31 @@ public sealed partial class FeatureTests
     }
 
     [Fact]
+    public void DateSystemShouldKeepElapsedTimeWhen1904SystemEnabled()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            workbook =>
+            {
+                var cell = workbook.AddWorksheet("Report").Cell("A1");
+                cell.Value = 1.0625;
+                cell.Style.NumberFormat.Format = "[h]:mm";
+            },
+            document =>
+            {
+                var wb = document.WorkbookPart!.Workbook!;
+                wb.WorkbookProperties ??= new WorkbookProperties();
+                wb.WorkbookProperties.Date1904 = true;
+            });
+
+        // Act
+        using var workbook = new TemplateWorkbook(stream);
+
+        // Assert
+        Assert.Equal("25:30", workbook.GetSheet("Report").GetCellText(1, 1));
+    }
+
+    [Fact]
     public void DateSystemShouldKeepDateWhen1900SystemDefault()
     {
         // Arrange

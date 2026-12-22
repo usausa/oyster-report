@@ -190,6 +190,7 @@ public sealed class StyleCatalogTests
     [InlineData(10, "0.00%")]
     [InlineData(14, "mm-dd-yy")]
     [InlineData(22, "m/d/yy h:mm")]
+    [InlineData(47, "mm:ss.0")]
     [InlineData(49, "@")]
     [InlineData(9999, "General")]
     public void ResolveNumberFormatShouldReturnBuiltInCode(int numFmtId, string expected)
@@ -227,6 +228,94 @@ public sealed class StyleCatalogTests
     }
 
     [Theory]
+    [InlineData(5, -1234.5d, "¥-1,235")]
+    [InlineData(6, -1234.5d, "¥-1,235")]
+    [InlineData(7, -1234.5d, "¥-1,234.50")]
+    [InlineData(8, -1234.5d, "¥-1,234.50")]
+    [InlineData(14, 45672.54524305555d, "2025/1/15")]
+    [InlineData(22, 45672.54524305555d, "2025/1/15 13:05")]
+    [InlineData(27, 45672.54524305555d, "R7.1.15")]
+    [InlineData(28, 45672.54524305555d, "令和7年1月15日")]
+    [InlineData(29, 45672.54524305555d, "令和7年1月15日")]
+    [InlineData(30, 45672.54524305555d, "1/15/25")]
+    [InlineData(31, 45672.54524305555d, "2025年1月15日")]
+    [InlineData(32, 45672.54524305555d, "13時05分")]
+    [InlineData(33, 45672.54524305555d, "13時05分09秒")]
+    [InlineData(34, 45672.54524305555d, "2025年1月")]
+    [InlineData(35, 45672.54524305555d, "1月15日")]
+    [InlineData(36, 45672.54524305555d, "R7.1.15")]
+    [InlineData(37, -1234.5d, "-1,235")]
+    [InlineData(38, -1234.5d, "-1,235")]
+    [InlineData(39, -1234.5d, "-1,234.50")]
+    [InlineData(40, -1234.5d, "-1,234.50")]
+    [InlineData(50, 45672.54524305555d, "R7.1.15")]
+    [InlineData(51, 45672.54524305555d, "令和7年1月15日")]
+    [InlineData(52, 45672.54524305555d, "2025年1月")]
+    [InlineData(53, 45672.54524305555d, "1月15日")]
+    [InlineData(54, 45672.54524305555d, "令和7年1月15日")]
+    [InlineData(55, 45672.54524305555d, "2025年1月")]
+    [InlineData(56, 45672.54524305555d, "1月15日")]
+    [InlineData(57, 45672.54524305555d, "R7.1.15")]
+    [InlineData(58, 45672.54524305555d, "令和7年1月15日")]
+    public void GetFormatCodeShouldRenderJapaneseBuiltInFormat(int numFmtId, double value, string expected)
+    {
+        // Arrange
+        var styles = LoadEmptyStyles("ja-JP");
+
+        // Act
+        var result = styles.GetFormatCode(numFmtId).Format(value).Text;
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData("[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy", "ja-JP", "2025年1月15日")]
+    [InlineData("[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy", "en-US", "Wednesday, January 15, 2025")]
+    [InlineData("[$-F400]h:mm:ss\\ AM/PM", "ja-JP", "13:05:09")]
+    [InlineData("[$-F400]h:mm:ss\\ AM/PM", "en-US", "1:05:09 PM")]
+    public void GetFormatCodeShouldRenderSystemDateAndTime(string code, string culture, string expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            workbook.AddWorksheet("Report").Cell("A1").Style.NumberFormat.Format = code;
+        });
+
+        var styles = LoadStyles(stream, culture);
+        var customId = styles.CustomNumberFormats.First(kv => kv.Value == code).Key;
+
+        // Act
+        var result = styles.GetFormatCode(customId).Format(45672.54524305555).Text;
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void LoadShouldPreferFormatCode16()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            workbook =>
+            {
+                workbook.AddWorksheet("Report").Cell("A1").Style.NumberFormat.Format = "[$]ggge\"年\";@";
+            },
+            document =>
+            {
+                var numberingFormat = document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!.Descendants<NumberingFormat>().First(static x => x.FormatCode == "[$]ggge\"年\";@");
+                numberingFormat.SetAttribute(new OpenXmlAttribute("x16r2", "formatCode16", "http://schemas.microsoft.com/office/spreadsheetml/2015/02/main", "[$-ja-JP-x-gannen]ggge\"年\";@"));
+            });
+
+        // Act
+        var styles = LoadStyles(stream);
+
+        // Assert
+        var customId = styles.CustomNumberFormats.First(static kv => kv.Value == "[$-ja-JP-x-gannen]ggge\"年\";@").Key;
+        Assert.Equal("令和元年", styles.GetFormatCode(customId).Format(43586).Text);
+    }
+
+    [Theory]
     [InlineData(14)]
     [InlineData(15)]
     [InlineData(16)]
@@ -245,7 +334,7 @@ public sealed class StyleCatalogTests
         var styles = LoadEmptyStyles();
 
         // Act
-        var result = styles.IsDateTimeFormat(numFmtId);
+        var result = styles.GetFormatCode(numFmtId).IsDateTime;
 
         // Assert
         Assert.True(result);
@@ -263,7 +352,7 @@ public sealed class StyleCatalogTests
         var styles = LoadEmptyStyles();
 
         // Act
-        var result = styles.IsDateTimeFormat(numFmtId);
+        var result = styles.GetFormatCode(numFmtId).IsDateTime;
 
         // Assert
         Assert.False(result);
@@ -273,14 +362,14 @@ public sealed class StyleCatalogTests
     // Helpers
     //--------------------------------------------------------------------------------
 
-    private static StyleCatalog LoadStyles(Stream stream)
+    private static StyleCatalog LoadStyles(Stream stream, string culture = "")
     {
         stream.Position = 0;
         using var doc = SpreadsheetDocument.Open(stream, isEditable: false);
-        return StyleCatalog.Load(doc.WorkbookPart!);
+        return StyleCatalog.Load(doc.WorkbookPart!, CultureInfo.GetCultureInfo(culture));
     }
 
-    private static StyleCatalog LoadEmptyStyles()
+    private static StyleCatalog LoadEmptyStyles(string culture = "")
     {
         // Build a minimal workbook without a WorkbookStylesPart so the catalog has
         // no custom number-format entries that could shadow built-in ids during lookup.
@@ -294,6 +383,6 @@ public sealed class StyleCatalogTests
             var sheets = wbPart.Workbook.AppendChild(new Sheets());
             sheets.Append(new Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = 1u, Name = "Report" });
         }
-        return LoadStyles(stream);
+        return LoadStyles(stream, culture);
     }
 }

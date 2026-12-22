@@ -21,7 +21,7 @@ internal static class PdfGenerator
         var options = context.RenderingOptions;
 
         var now = options.TimeProvider.GetLocalNow();
-        var culture = options.HeaderFooterCulture ?? CultureInfo.CurrentCulture;
+        var culture = options.Culture ?? CultureInfo.CurrentCulture;
 
         var writer = new PdfDocumentWriter(output, context.CompressContentStreams, context.CompressionLevel);
         if (context.EmbedDocumentMetadata)
@@ -172,7 +172,8 @@ internal static class PdfGenerator
 
             var font = fonts.Resolve(sourceCell.Style.Font, context.RenderingOptions.DefaultCellFontSize);
             CollectMissingGlyphs(font, sourceCell.DisplayText, missingGlyphs);
-            var fontColor = ToColor(sourceCell.Style.Font.ColorHex);
+            var textColor = sourceCell.Value.TextColor;
+            var fontColor = textColor == default ? ToColor(sourceCell.Style.Font.ColorHex) : new PdfColor(textColor.A, textColor.R, textColor.G, textColor.B);
             var content = renderCell.ContentBounds;
             var text = renderCell.TextBounds;
 

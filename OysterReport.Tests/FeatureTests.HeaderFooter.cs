@@ -199,7 +199,7 @@ public sealed partial class FeatureTests
         {
             RenderingOptions =
             {
-                HeaderFooterCulture = CultureInfo.InvariantCulture,
+                Culture = CultureInfo.InvariantCulture,
                 TimeProvider = new FixedTimeProvider(new DateTimeOffset(2026, 11, 2, 14, 5, 0, TimeSpan.Zero))
             }
         };
@@ -214,6 +214,40 @@ public sealed partial class FeatureTests
         var text = TestHelper.GetPageText(pdfBytes, 1);
         Assert.Contains(HeaderFooterTemplateName, text, StringComparison.Ordinal);
         Assert.Contains("11/02/2026 14:05", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HeaderFooterShouldFollowCurrentCultureWhenCultureNotSpecified()
+    {
+        // Arrange
+        using var stream = CreateHeaderFooterTemplate(static x => x.Append(new OddFooter("&C&D")));
+        using var workbook = new TemplateWorkbook(stream);
+        var engine = new OysterReportEngine
+        {
+            RenderingOptions =
+            {
+                TimeProvider = new FixedTimeProvider(new DateTimeOffset(2026, 11, 2, 14, 5, 0, TimeSpan.Zero))
+            }
+        };
+
+        // Act
+        using var output = new MemoryStream();
+        var culture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("ja-JP");
+        try
+        {
+            engine.GeneratePdf(workbook, output);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = culture;
+        }
+
+        var pdfBytes = output.ToArray();
+        TestHelper.SavePdf(nameof(HeaderFooterShouldFollowCurrentCultureWhenCultureNotSpecified), pdfBytes);
+
+        // Assert
+        Assert.Contains("2026/11/02", TestHelper.GetPageText(pdfBytes, 1), StringComparison.Ordinal);
     }
 
     [Fact]

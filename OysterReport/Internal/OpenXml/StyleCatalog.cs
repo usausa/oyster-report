@@ -1,5 +1,6 @@
 namespace OysterReport.Internal.OpenXml;
 
+using System.Globalization;
 using System.Xml.Linq;
 
 using DocumentFormat.OpenXml.Packaging;
@@ -48,7 +49,20 @@ internal sealed record CellXfEntry(
 
 internal sealed class StyleCatalog
 {
+    private const string FormatCode16Name = "formatCode16";
+    private const string FormatCode16Namespace = "http://schemas.microsoft.com/office/spreadsheetml/2015/02/main";
+
+    private const string SystemDatePrefix = "[$-F800]";
+    private const string SystemTimePrefix = "[$-F400]";
+
+    private const string JapaneseLongDate = "yyyy\"年\"m\"月\"d\"日\"";
+    private const string JapaneseLongTime = "h:mm:ss";
+
     private static readonly XNamespace A = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+    private readonly Dictionary<int, ExcelFormatCode> formatCodes = [];
+
+    private readonly bool isJapanese;
 
     public FontEntry[] Fonts { get; }
 
@@ -74,7 +88,8 @@ internal sealed class StyleCatalog
         Dictionary<int, string> customFormats,
         ColorResolver resolver,
         string defaultFontName,
-        double defaultFontSize)
+        double defaultFontSize,
+        bool isJapanese)
     {
         Fonts = fonts;
         Fills = fills;
@@ -84,12 +99,14 @@ internal sealed class StyleCatalog
         ColorResolver = resolver;
         DefaultFontName = defaultFontName;
         DefaultFontSize = defaultFontSize;
+        this.isJapanese = isJapanese;
     }
 
-    public static StyleCatalog Load(WorkbookPart workbookPart)
+    public static StyleCatalog Load(WorkbookPart workbookPart, CultureInfo culture)
     {
         var themeColors = LoadThemeColors(workbookPart.ThemePart);
         var resolver = new ColorResolver(themeColors);
+        var isJapanese = culture.Name is "ja" or "ja-JP";
 
         var styles = workbookPart.WorkbookStylesPart?.Stylesheet;
         if (styles is null)
@@ -102,7 +119,8 @@ internal sealed class StyleCatalog
                 [],
                 resolver,
                 "Calibri",
-                11d);
+                11d,
+                isJapanese);
         }
 
         var fonts = ReadFonts(styles, resolver).ToArray();
@@ -113,20 +131,37 @@ internal sealed class StyleCatalog
 
         var defaultFont = fonts.Length > 0 ? fonts[0] : new FontEntry("Calibri", 11, false, false, false, false, "#FF000000");
 
-        return new StyleCatalog(fonts, fills, borders, cellXfs, customFormats, resolver, defaultFont.Name, defaultFont.Size);
+        return new StyleCatalog(fonts, fills, borders, cellXfs, customFormats, resolver, defaultFont.Name, defaultFont.Size, isJapanese);
+    }
+
+    public ExcelFormatCode GetFormatCode(int numFmtId)
+    {
+        if (!formatCodes.TryGetValue(numFmtId, out var code))
+        {
+            code = ExcelFormatCode.Parse(ResolveNumberFormat(numFmtId));
+            formatCodes[numFmtId] = code;
+        }
+
+        return code;
     }
 
     public string ResolveNumberFormat(int numFmtId)
     {
-        if (CustomNumberFormats.TryGetValue(numFmtId, out var code))
+        if (!CustomNumberFormats.TryGetValue(numFmtId, out var code))
         {
-            return code;
+            return isJapanese ? ResolveJapaneseNumberFormat(numFmtId) : ResolveBuiltInNumberFormat(numFmtId);
+        }
+        if (isJapanese && code.StartsWith(SystemDatePrefix, StringComparison.Ordinal))
+        {
+            return JapaneseLongDate;
+        }
+        if (isJapanese && code.StartsWith(SystemTimePrefix, StringComparison.Ordinal))
+        {
+            return JapaneseLongTime;
         }
 
-        return ResolveBuiltInNumberFormat(numFmtId);
+        return code;
     }
-
-    public bool IsDateTimeFormat(int numFmtId) => ExcelFormatCode.IsDateTime(ResolveNumberFormat(numFmtId));
 
     private static IEnumerable<FontEntry> ReadFonts(Stylesheet styles, ColorResolver resolver)
     {
@@ -233,7 +268,9 @@ internal sealed class StyleCatalog
             {
                 continue;
             }
-            dict[(int)nf.NumberFormatId.Value] = nf.FormatCode.Value ?? string.Empty;
+
+            var formatCode16 = nf.ExtendedAttributes.FirstOrDefault(static x => x is { LocalName: FormatCode16Name, NamespaceUri: FormatCode16Namespace });
+            dict[(int)nf.NumberFormatId.Value] = formatCode16.Value ?? nf.FormatCode.Value ?? string.Empty;
         }
 
         return dict;
@@ -249,6 +286,33 @@ internal sealed class StyleCatalog
             null,
             BorderLineStyle.None,
             null);
+
+    private static string ResolveJapaneseNumberFormat(int id) => id switch
+    {
+        5 => "\"¥\"#,##0;\"¥\"-#,##0",
+        6 => "\"¥\"#,##0;[Red]\"¥\"-#,##0",
+        7 => "\"¥\"#,##0.00;\"¥\"-#,##0.00",
+        8 => "\"¥\"#,##0.00;[Red]\"¥\"-#,##0.00",
+        14 => "yyyy/m/d",
+        22 => "yyyy/m/d h:mm",
+        27 or 36 or 50 or 57 => "[$-411]ge.m.d",
+        28 or 29 or 51 or 54 or 58 => "[$-411]ggge\"年\"m\"月\"d\"日\"",
+        30 => "m/d/yy",
+        31 => JapaneseLongDate,
+        32 => "h\"時\"mm\"分\"",
+        33 => "h\"時\"mm\"分\"ss\"秒\"",
+        34 or 52 or 55 => "yyyy\"年\"m\"月\"",
+        35 or 53 or 56 => "m\"月\"d\"日\"",
+        37 => "#,##0;-#,##0",
+        38 => "#,##0;[Red]-#,##0",
+        39 => "#,##0.00;-#,##0.00",
+        40 => "#,##0.00;[Red]-#,##0.00",
+        41 => "_ * #,##0_ ;_ * -#,##0_ ;_ * \"-\"_ ;_ @_ ",
+        42 => "_ \"¥\"* #,##0_ ;_ \"¥\"* -#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ",
+        43 => "_ * #,##0.00_ ;_ * -#,##0.00_ ;_ * \"-\"??_ ;_ @_ ",
+        44 => "_ \"¥\"* #,##0.00_ ;_ \"¥\"* -#,##0.00_ ;_ \"¥\"* \"-\"??_ ;_ @_ ",
+        _ => ResolveBuiltInNumberFormat(id)
+    };
 
     private static string ResolveBuiltInNumberFormat(int id) => id switch
     {
@@ -277,7 +341,7 @@ internal sealed class StyleCatalog
         40 => "#,##0.00;[Red](#,##0.00)",
         45 => "mm:ss",
         46 => "[h]:mm:ss",
-        47 => "mmss.0",
+        47 => "mm:ss.0",
         48 => "##0.0E+0",
         49 => "@",
         _ => "General"
