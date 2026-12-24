@@ -59,7 +59,7 @@ internal enum ExcelConditionOperator
 
 internal readonly record struct ExcelFormatToken(ExcelFormatTokenType Type, int Length, string Text);
 
-internal readonly record struct ExcelFormattedText(string Text, ArgbColor Color);
+internal readonly record struct ExcelFormattedText(string Text, ArgbColor Color, string? LayoutText = null);
 
 internal sealed record ExcelFormatCondition(ExcelConditionOperator Operator, double Value)
 {
@@ -96,6 +96,10 @@ internal sealed record ExcelFormatSection
     public required ExcelFormatToken[] Tokens { get; init; }
 
     public bool IsValueOnly => Tokens is [{ Type: ExcelFormatTokenType.General or ExcelFormatTokenType.Text }];
+
+    public bool HasGeneral => (Numeral == ExcelNumeralType.None) && Array.Exists(Tokens, static x => x.Type == ExcelFormatTokenType.General);
+
+    public bool HasMarks { get; init; }
 
     public ArgbColor Color { get; init; }
 

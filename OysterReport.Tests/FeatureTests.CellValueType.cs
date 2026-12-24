@@ -30,6 +30,7 @@ public sealed partial class FeatureTests
             var cell = sheet.Cell("A1");
             cell.Value = new DateTime(2025, 1, 15);
             cell.Style.DateFormat.Format = "yyyy/MM/dd";
+            sheet.Column(1).Width = 12d;
         });
 
         // Act

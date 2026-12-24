@@ -52,6 +52,32 @@ internal static class EnumMaps
         };
     }
 
+    public static UnderlineStyle ToUnderlineStyle(Underline? underline)
+    {
+        if (underline is null)
+        {
+            return UnderlineStyle.None;
+        }
+
+        var raw = underline.Val?.Value ?? UnderlineValues.Single;
+        return raw switch
+        {
+            _ when raw == UnderlineValues.None => UnderlineStyle.None,
+            _ when raw == UnderlineValues.Double => UnderlineStyle.Double,
+            _ when raw == UnderlineValues.SingleAccounting => UnderlineStyle.SingleAccounting,
+            _ when raw == UnderlineValues.DoubleAccounting => UnderlineStyle.DoubleAccounting,
+            _ => UnderlineStyle.Single
+        };
+    }
+
+    public static TextDirection ToTextDirection(uint? rotation) => rotation switch
+    {
+        90u => TextDirection.Up,
+        180u => TextDirection.Down,
+        255u => TextDirection.Stacked,
+        _ => TextDirection.Horizontal
+    };
+
     public static VerticalAlignment ToVerticalAlignment(VerticalAlignmentValues? value)
     {
         if (value is null)
@@ -70,17 +96,8 @@ internal static class EnumMaps
         };
     }
 
-    public static PaperSize ToPaperSize(uint? code)
-    {
-        if (code is null)
-        {
-            return PaperSize.A4Paper;
-        }
-
-        return Enum.IsDefined(typeof(PaperSize), (int)code.Value)
-            ? (PaperSize)code.Value
-            : PaperSize.Default;
-    }
+    public static PaperSize ToPaperSize(uint? code) =>
+        (PaperSize)(code ?? (uint)PaperSize.LetterPaper);
 
     public static PageOrientation ToPageOrientation(OrientationValues? value)
     {

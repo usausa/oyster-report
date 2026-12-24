@@ -1,6 +1,7 @@
 namespace OysterReport.Internal;
 
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 
 // ReportWorkbook
 // ├── ReportMetadata                 Template name
@@ -18,9 +19,10 @@ using System.Diagnostics.CodeAnalysis;
 //     │   └── ReportMergeInfo?      Merge owner information
 //     ├── ReportMergedRange[]        Merged cell ranges
 //     ├── ReportImage[]              Embedded images
-//     ├── ReportPageSetup            Paper, margins, and centering
+//     ├── ReportDrawing[]            Drawings that are not rendered
+//     ├── ReportPageSetup            Paper, margins, scaling, and centering
 //     ├── ReportHeaderFooter         Header/footer text
-//     ├── ReportPrintArea?           Print area
+//     ├── ReportPrintArea[]          Print areas
 //     └── ReportPageBreak[]          Horizontal/vertical page breaks
 
 // ReSharper disable UseWithExpressionToCopyRecord
@@ -48,6 +50,18 @@ internal sealed record ReportMeasurementProfile
 {
     public double MaxDigitWidth { get; init; } = 7d;
 
+    public double PrintMaxDigitWidth { get; init; } = 43.75d;
+
+    public double RowHeight { get; init; } = 15d;
+
+    public double PrintRowHeight { get; init; } = 125d;
+
+    public int Low { get; init; }
+
+    public double LowRatio { get; init; } = PrintUnits.DotsPerPixel;
+
+    public double PrintSpaceWidth { get; init; } = 20d;
+
     public double ColumnWidthAdjustment { get; init; } = 1d;
 
     public ReportMeasurementProfile DeepClone() => this with { };
@@ -59,7 +73,7 @@ internal sealed record ReportMeasurementProfile
 // The records below (ReportCellValue, ReportCellStyle and its nested Font/Fill/
 // Borders/Alignment records, ReportMergeInfo) are immutable and intentionally shared
 // across cells, sheets, and workbooks: the loader caches one style per style index,
-// CloneCore preserves that sharing, and CopyRowContent shares value/style with the
+// CloneCore preserves that sharing, and InsertCopiedRowsAt shares value/style with the
 // source row. Keep every property init-only — an in-place mutation would corrupt every
 // cell sharing the instance. Replace the whole record (e.g. SetCellText) instead.
 //--------------------------------------------------------------------------------
@@ -67,12 +81,20 @@ internal sealed record ReportMeasurementProfile
 [ExcludeFromCodeCoverage]
 internal sealed record ReportCellValue
 {
+    public static ReportCellValue Blank { get; } = new();
+
     public CellValueKind Kind { get; init; } = CellValueKind.Blank;
 
     // [MEMO]: Use the typed source value when adding value-aware formatting or placeholder features.
     public object? RawValue { get; init; }
 
     public ArgbColor TextColor { get; init; }
+
+    public string? LayoutText { get; init; }
+
+    public bool IsAssigned { get; init; }
+
+    public bool IsRichText { get; init; }
 
     // RawValue is boxed primitive / string / DateTime / TimeSpan — all immutable, so shared reference is safe.
     public ReportCellValue DeepClone() => this with { };
@@ -89,7 +111,7 @@ internal sealed record ReportFont
 
     public bool Italic { get; init; }
 
-    public bool Underline { get; init; }
+    public UnderlineStyle Underline { get; init; }
 
     public bool Strikeout { get; init; }
 
@@ -145,13 +167,25 @@ internal sealed record ReportAlignment
 
     public VerticalAlignment Vertical { get; init; } = VerticalAlignment.Top;
 
+    public int Indent { get; init; }
+
+    public TextDirection Direction { get; init; }
+
+    public bool ShrinkToFit { get; init; }
+
+    public bool JustifiesLastLine { get; init; }
+
     public ReportAlignment DeepClone() => this with { };
 }
 
 [ExcludeFromCodeCoverage]
 internal sealed record ReportCellStyle
 {
+    public static ReportCellStyle Default { get; } = new();
+
     public ReportFont Font { get; init; } = new();
+
+    public ReportFont? RunFont { get; init; }
 
     public ReportFill Fill { get; init; } = new();
 
@@ -161,9 +195,23 @@ internal sealed record ReportCellStyle
 
     public bool WrapText { get; init; }
 
+    public bool IsTextFormat { get; init; }
+
+    public bool HasVisibleFormat =>
+        !Fill.BackgroundColorHex.StartsWith("#00", StringComparison.Ordinal) ||
+        (Borders.Left.Style != BorderLineStyle.None) ||
+        (Borders.Top.Style != BorderLineStyle.None) ||
+        (Borders.Right.Style != BorderLineStyle.None) ||
+        (Borders.Bottom.Style != BorderLineStyle.None);
+
+    public ReportCellStyle WithoutTopBorder() => this with { Borders = Borders with { Top = new ReportBorder() } };
+
+    public ReportCellStyle WithoutRunFont() => RunFont is null ? this : this with { RunFont = null };
+
     public ReportCellStyle DeepClone() => this with
     {
         Font = Font.DeepClone(),
+        RunFont = RunFont?.DeepClone(),
         Fill = Fill.DeepClone(),
         Borders = Borders.DeepClone(),
         Alignment = Alignment.DeepClone()
@@ -174,7 +222,7 @@ internal sealed record ReportCellStyle
 internal sealed record ReportMergeInfo
 {
     // [MEMO] Retained for debugging and for future features that need to identify the owner from a non-owner merged cell.
-    public string OwnerCellAddress { get; init; } = string.Empty;
+    public string OwnerCellAddress => AddressHelper.ToAddress(Range.StartRow, Range.StartColumn);
 
     public ReportRange Range { get; init; }
 
@@ -188,7 +236,6 @@ internal sealed record ReportMergeInfo
 [ExcludeFromCodeCoverage]
 internal sealed record ReportPageBreak
 {
-    // [MEMO] Not used by the current single-page rendering flow, but kept for future multipage support together with HorizontalPageBreaks / VerticalPageBreaks.
     public int Index { get; init; }
 
     public ReportPageBreak DeepClone() => this with { };
@@ -197,9 +244,17 @@ internal sealed record ReportPageBreak
 [ExcludeFromCodeCoverage]
 internal sealed record ReportPrintArea
 {
-    public ReportRange Range { get; init; }
+    public ReportRange Range { get; set; }
 
     public ReportPrintArea DeepClone() => this with { };
+}
+
+[ExcludeFromCodeCoverage]
+internal sealed record ReportUnsupportedSetting
+{
+    public string Name { get; init; } = string.Empty;
+
+    public string Message { get; init; } = string.Empty;
 }
 
 [ExcludeFromCodeCoverage]
@@ -212,7 +267,6 @@ internal sealed record ReportHeaderFooter
 
     public bool DifferentOddEven { get; init; }
 
-    // [MEMO]: Apply Excel's header/footer scaling rule during PDF rendering.
     public bool ScaleWithDocument { get; init; } = true;
 
     public string? OddHeader { get; init; }
@@ -233,30 +287,31 @@ internal sealed record ReportHeaderFooter
 [ExcludeFromCodeCoverage]
 internal sealed record ReportPageSetup
 {
-    public PaperSize PaperSize { get; init; } = PaperSize.A4Paper;
+    public PaperSize PaperSize { get; init; } = PaperSize.Default;
 
     public PageOrientation Orientation { get; init; } = PageOrientation.Default;
 
-    public ReportThickness Margins { get; init; } = new() { Left = 36d, Top = 36d, Right = 36d, Bottom = 36d };
+    public ReportThickness Margins { get; init; } = new() { Left = 50.4d, Top = 54d, Right = 50.4d, Bottom = 54d };
 
-    public double HeaderMarginPoint { get; init; } = 18d;
+    public double HeaderMarginPoint { get; init; } = 21.6d;
 
-    public double FooterMarginPoint { get; init; } = 18d;
+    public double FooterMarginPoint { get; init; } = 21.6d;
 
-    // [MEMO]: Apply Excel print scaling when multipage fit/scaling support is implemented.
     public int ScalePercent { get; init; } = 100;
 
-    // [MEMO]: Apply Excel fit-to-page width scaling when multipage fit/scaling support is implemented.
-    public int? FitToPagesWide { get; init; }
+    public bool FitToPage { get; init; }
 
-    // [MEMO]: Apply Excel fit-to-page height scaling when multipage fit/scaling support is implemented.
-    public int? FitToPagesTall { get; init; }
+    public int? FitToPagesWide { get; init; } = 1;
+
+    public int? FitToPagesTall { get; init; } = 1;
+
+    public bool PrintsOverThenDown { get; init; }
 
     public bool CenterHorizontally { get; init; }
 
     public bool CenterVertically { get; init; }
 
-    // Page number of the first page (null for Auto); applied to the first sheet of a document only
+    // Page number of the first page (null for Auto)
     public int? FirstPageNumber { get; init; }
 
     public ReportPageSetup DeepClone() => this with { };
@@ -273,11 +328,11 @@ internal sealed class ReportRow
 
     public double HeightPoint { get; set; }
 
-    public double TopPoint { get; set; }
-
     public bool IsHidden { get; init; }
 
     public int OutlineLevel { get; init; }
+
+    public ReportCellStyle? Style { get; set; }
 }
 
 [ExcludeFromCodeCoverage]
@@ -287,13 +342,29 @@ internal sealed class ReportColumn
 
     public double WidthPoint { get; init; }
 
-    public double LeftPoint { get; set; }
+    public bool IsHidden { get; init; }
+
+    public int OutlineLevel { get; init; }
+
+    public double OriginalExcelWidth { get; init; }
+}
+
+[ExcludeFromCodeCoverage]
+internal sealed record ReportColumnBand
+{
+    public int StartColumn { get; init; }
+
+    public int EndColumn { get; init; }
+
+    public double WidthPoint { get; init; }
 
     public bool IsHidden { get; init; }
 
     public int OutlineLevel { get; init; }
 
     public double OriginalExcelWidth { get; init; }
+
+    public ReportCellStyle Style { get; init; } = new();
 }
 
 [ExcludeFromCodeCoverage]
@@ -328,25 +399,44 @@ internal sealed class ReportTable
 }
 
 [ExcludeFromCodeCoverage]
-internal sealed class ReportImage
+internal record ReportDrawing
 {
     public string Name { get; init; } = string.Empty;
+
+    public ReportDrawingPlacement Placement { get; init; }
 
     public string FromCellAddress { get; set; } = string.Empty;
 
     public string? ToCellAddress { get; set; }
 
-    public ReportOffset Offset { get; init; }
+    public ReportOffset Offset { get; set; }
 
-    public double WidthPoint { get; init; }
+    public ReportOffset ToOffset { get; set; }
 
-    public double HeightPoint { get; init; }
+    public double WidthPoint { get; set; }
 
+    public double HeightPoint { get; set; }
+
+    public ReportRect Part { get; init; } = new() { Width = 1d, Height = 1d };
+}
+
+[ExcludeFromCodeCoverage]
+internal sealed record ReportImage : ReportDrawing
+{
     public bool InCell { get; init; }
 
     public ReportImageFit Fit { get; set; } = ReportImageFit.Fill;
 
     public ReadOnlyMemory<byte> ImageBytes { get; set; }
+
+    public ReportImage()
+    {
+    }
+
+    public ReportImage(ReportDrawing drawing)
+        : base(drawing)
+    {
+    }
 }
 
 [ExcludeFromCodeCoverage]
@@ -358,13 +448,15 @@ internal sealed class ReportCell
 
     public string Address => AddressHelper.ToAddress(Row, Column);
 
-    public ReportCellValue Value { get; set; } = new();
+    public ReportCellValue Value { get; set; } = ReportCellValue.Blank;
 
     public string DisplayText { get; set; } = string.Empty;
 
-    public ReportCellStyle Style { get; set; } = new();
+    public ReportCellStyle Style { get; set; } = ReportCellStyle.Default;
 
     public ReportMergeInfo? Merge { get; set; }
+
+    public bool HasContent => (Value.Kind != CellValueKind.Blank) || (Merge is not null) || Style.HasVisibleFormat;
 }
 
 [ExcludeFromCodeCoverage]
@@ -379,6 +471,8 @@ internal sealed class ReportSheet
     private readonly List<ReportMergedRange> mergedRanges = [];
     private readonly List<ReportTable> tables = [];
     private readonly List<ReportImage> images = [];
+    private readonly List<ReportDrawing> unsupportedDrawings = [];
+    private readonly List<ReportPrintArea> printAreas = [];
     private readonly List<ReportPageBreak> horizontalPageBreaks = [];
     private readonly List<ReportPageBreak> verticalPageBreaks = [];
 
@@ -387,7 +481,9 @@ internal sealed class ReportSheet
 
     public string Name { get; set; } = string.Empty;
 
-    public ReportRange UsedRange { get; set; } = new() { StartRow = 1, StartColumn = 1, EndRow = 1, EndColumn = 1 };
+    public int TemplateIndex { get; set; }
+
+    public bool IsHidden { get; set; }
 
     public IReadOnlyList<ReportRow> Rows
     {
@@ -424,11 +520,19 @@ internal sealed class ReportSheet
 
     public IReadOnlyList<ReportImage> Images => images;
 
+    public IReadOnlyList<ReportDrawing> UnsupportedDrawings => unsupportedDrawings;
+
     public ReportPageSetup PageSetup { get; set; } = new();
 
     public ReportHeaderFooter HeaderFooter { get; set; } = new();
 
-    public ReportPrintArea? PrintArea { get; set; }
+    public IReadOnlyList<ReportPrintArea> PrintAreas => printAreas;
+
+    public ReportRange? TitleRows { get; set; }
+
+    public ReportRange? TitleColumns { get; set; }
+
+    public IReadOnlyList<ReportUnsupportedSetting> UnsupportedSettings { get; set; } = [];
 
     public IReadOnlyList<ReportPageBreak> HorizontalPageBreaks => horizontalPageBreaks;
 
@@ -447,7 +551,17 @@ internal sealed class ReportSheet
         private set => field = !value;
     }
 
+    public IReadOnlyList<ReportColumnBand> ColumnBands { get; set; } = [];
+
+    public ReportCellStyle DefaultCellStyle { get; set; } = new();
+
+    public double DefaultColumnWidthPoint { get; set; } = 48d;
+
     public double DefaultRowHeightPoint { get; set; } = 15d;
+
+    public bool HidesUndefinedRows { get; set; }
+
+    public double UndefinedRowHeightPoint => HidesUndefinedRows ? 0d : DefaultRowHeightPoint;
 
     public void AddRowDefinition(ReportRow row)
     {
@@ -481,6 +595,10 @@ internal sealed class ReportSheet
 
     public int RemoveImages(Predicate<ReportImage> match) => images.RemoveAll(match);
 
+    public void AddUnsupportedDrawing(ReportDrawing drawing) => unsupportedDrawings.Add(drawing);
+
+    public void AddPrintArea(ReportPrintArea printArea) => printAreas.Add(printArea);
+
     public void AddHorizontalPageBreak(ReportPageBreak pageBreak) => horizontalPageBreaks.Add(pageBreak);
 
     public void AddVerticalPageBreak(ReportPageBreak pageBreak) => verticalPageBreaks.Add(pageBreak);
@@ -494,27 +612,6 @@ internal sealed class ReportSheet
             var r = a.Row.CompareTo(b.Row);
             return r != 0 ? r : a.Column.CompareTo(b.Column);
         });
-
-        var top = 0d;
-        var previousIndex = 0;
-        foreach (var row in rows)
-        {
-            if (row.Index > previousIndex + 1)
-            {
-                top += (row.Index - previousIndex - 1) * DefaultRowHeightPoint;
-            }
-
-            row.TopPoint = top;
-            top += row.HeightPoint;
-            previousIndex = row.Index;
-        }
-
-        var left = 0d;
-        foreach (var column in columns)
-        {
-            column.LeftPoint = left;
-            left += column.WidthPoint;
-        }
 
         cellIndex.Clear();
         foreach (var cell in cells)
@@ -580,9 +677,78 @@ internal sealed class ReportSheet
             AddRowDefinition(new ReportRow
             {
                 Index = row,
-                HeightPoint = DefaultRowHeightPoint
+                HeightPoint = DefaultRowHeightPoint,
+                IsHidden = HidesUndefinedRows
             });
         }
+    }
+
+    public void EnsureColumnDefinition(int column)
+    {
+        for (var index = columns.Count + 1; index <= column; index++)
+        {
+            columns.Add(CreateColumn(index));
+        }
+    }
+
+    private ReportColumn CreateColumn(int index) =>
+        FindColumnBand(index) is { } band
+            ? new ReportColumn
+            {
+                Index = index,
+                WidthPoint = band.WidthPoint,
+                IsHidden = band.IsHidden,
+                OutlineLevel = band.OutlineLevel,
+                OriginalExcelWidth = band.OriginalExcelWidth
+            }
+            : new ReportColumn { Index = index, WidthPoint = DefaultColumnWidthPoint };
+
+    private ReportColumnBand? FindColumnBand(int column)
+    {
+        foreach (var band in ColumnBands)
+        {
+            if ((column >= band.StartColumn) && (column <= band.EndColumn))
+            {
+                return band;
+            }
+        }
+
+        return null;
+    }
+
+    public double GetPrintedRowHeightPoint(int row) =>
+        GetRowDefinition(row) is { } definition
+            ? definition.IsHidden ? 0d : definition.HeightPoint
+            : UndefinedRowHeightPoint;
+
+    public double GetPrintedColumnWidthPoint(int column)
+    {
+        var definition = column <= columns.Count ? columns[column - 1] : CreateColumn(column);
+        return definition.IsHidden ? 0d : definition.WidthPoint;
+    }
+
+    public int GetLastVisibleRow() =>
+        UndefinedRowHeightPoint > 0d
+            ? AddressHelper.MaxRow
+            : rows.Where(static x => !x.IsHidden && (x.HeightPoint > 0d)).Select(static x => x.Index).DefaultIfEmpty().Max();
+
+    public int GetLastVisibleColumn()
+    {
+        var column = AddressHelper.MaxColumn;
+        while ((column > 0) && (GetPrintedColumnWidthPoint(column) <= 0d))
+        {
+            column = FindColumnBand(column) is { } band ? band.StartColumn - 1 : column - 1;
+        }
+
+        return column;
+    }
+
+    public ReportCellStyle GetColumnStyle(int column) => FindColumnBand(column)?.Style ?? DefaultCellStyle;
+
+    public IReadOnlyList<ReportCell> GetSortedCells()
+    {
+        EnsureLayout();
+        return IsCellOrderSorted ? cells : cells.OrderBy(static x => x.Row).ThenBy(static x => x.Column).ToList();
     }
 
     public ReportCell? FindCell(int row, int column)
@@ -591,13 +757,156 @@ internal sealed class ReportSheet
         return cellIndex.GetValueOrDefault((row, column));
     }
 
+    public ReportCell GetOrAddCell(int row, int column)
+    {
+        if (FindCell(row, column) is { } existing)
+        {
+            return existing;
+        }
+
+        var cell = new ReportCell { Row = row, Column = column, Style = GetColumnStyle(column), Merge = ResolveMerge(row, column) };
+        AddCell(cell);
+        return cell;
+    }
+
+    public ReportMergeInfo? ResolveMerge(int row, int column)
+    {
+        if (FindCell(row, column) is { } cell)
+        {
+            return cell.Merge;
+        }
+
+        foreach (var merged in mergedRanges)
+        {
+            if (merged.Range.Contains(row, column))
+            {
+                return new ReportMergeInfo { Range = merged.Range };
+            }
+        }
+
+        return null;
+    }
+
+    public void InsertCopiedRowsAt(int insertAtRow, int startRow, int endRow)
+    {
+        var count = endRow - startRow + 1;
+        var offset = insertAtRow - startRow;
+        var grownMerges = CollectGrownMerges(insertAtRow, count);
+        var copiedMerges = CollectCopiedMerges(startRow, endRow, offset, grownMerges);
+        var copiedCells = new List<ReportCell>();
+        foreach (var cell in CollectionsMarshal.AsSpan(cells))
+        {
+            if ((cell.Row >= startRow) && (cell.Row <= endRow))
+            {
+                var row = cell.Row + offset;
+                var grownMerge = FindMerge(grownMerges, row, cell.Column);
+                if ((grownMerge is null) || grownMerge.Range.Contains(ShiftRow(cell.Row, insertAtRow, count), cell.Column))
+                {
+                    copiedCells.Add(new ReportCell
+                    {
+                        Row = row,
+                        Column = cell.Column,
+                        Value = cell.Value,
+                        DisplayText = cell.DisplayText,
+                        Style = cell.Style,
+                        Merge = grownMerge ?? FindMerge(copiedMerges, row, cell.Column)
+                    });
+                }
+            }
+
+            if ((cell.Row == insertAtRow - 1) && (FindMerge(grownMerges, cell.Row, cell.Column) is { } merge))
+            {
+                for (var row = startRow; row <= endRow; row++)
+                {
+                    if (!merge.Range.Contains(ShiftRow(row, insertAtRow, count), cell.Column))
+                    {
+                        copiedCells.Add(new ReportCell
+                        {
+                            Row = row + offset,
+                            Column = cell.Column,
+                            Style = cell.Row == merge.Range.StartRow ? cell.Style.WithoutTopBorder() : cell.Style,
+                            Merge = merge
+                        });
+                    }
+                }
+            }
+        }
+
+        InsertEmptyRowsAt(insertAtRow, count);
+
+        cells.AddRange(copiedCells);
+        foreach (var merge in copiedMerges)
+        {
+            mergedRanges.Add(new ReportMergedRange { Range = merge.Range });
+        }
+
+        for (var row = startRow; row <= endRow; row++)
+        {
+            if ((GetRowDefinition(ShiftRow(row, insertAtRow, count)) is { } source) && (GetRowDefinition(row + offset) is { } destination))
+            {
+                destination.HeightPoint = source.HeightPoint;
+                destination.Style = source.Style;
+            }
+        }
+    }
+
+    private static int ShiftRow(int row, int insertAtRow, int count) => row < insertAtRow ? row : row + count;
+
+    private List<ReportMergeInfo> CollectGrownMerges(int insertAtRow, int count)
+    {
+        var results = new List<ReportMergeInfo>();
+        foreach (var mr in mergedRanges)
+        {
+            if (mr.Range.SpansInsertion(insertAtRow))
+            {
+                results.Add(new ReportMergeInfo { Range = mr.Range.InsertRows(insertAtRow, count) });
+            }
+        }
+
+        return results;
+    }
+
+    private List<ReportMergeInfo> CollectCopiedMerges(int startRow, int endRow, int offset, List<ReportMergeInfo> grownMerges)
+    {
+        var results = new List<ReportMergeInfo>();
+        foreach (var mr in mergedRanges)
+        {
+            if ((mr.Range.StartRow >= startRow) && (mr.Range.EndRow <= endRow))
+            {
+                var range = mr.Range with { StartRow = mr.Range.StartRow + offset, EndRow = mr.Range.EndRow + offset };
+                if (!grownMerges.Exists(x => x.Range.Intersects(range)))
+                {
+                    results.Add(new ReportMergeInfo { Range = range });
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static ReportMergeInfo? FindMerge(List<ReportMergeInfo> merges, int row, int column)
+    {
+        foreach (var merge in merges)
+        {
+            if (merge.Range.Contains(row, column))
+            {
+                return merge;
+            }
+        }
+
+        return null;
+    }
+
     // Inserts `count` blank rows at `insertAtRow`, shifting existing rows/cells/merges/images/breaks down.
-    public void InsertEmptyRowsAt(int insertAtRow, int count)
+    private void InsertEmptyRowsAt(int insertAtRow, int count)
     {
         if (count <= 0)
         {
             return;
         }
+
+        ShiftDrawingRows(images, insertAtRow, count);
+        ShiftDrawingRows(unsupportedDrawings, insertAtRow, count);
 
         foreach (var row in rows)
         {
@@ -616,146 +925,45 @@ internal sealed class ReportSheet
             });
         }
 
-        foreach (var cell in cells)
+        foreach (var cell in CollectionsMarshal.AsSpan(cells))
         {
             if (cell.Row >= insertAtRow)
             {
                 cell.Row += count;
-                if (cell.Merge is not null)
-                {
-                    var mr = cell.Merge.Range;
-                    cell.Merge = new ReportMergeInfo
-                    {
-                        OwnerCellAddress = AddressHelper.ToAddress(mr.StartRow + count, mr.StartColumn),
-                        Range = new ReportRange
-                        {
-                            StartRow = mr.StartRow + count,
-                            StartColumn = mr.StartColumn,
-                            EndRow = mr.EndRow + count,
-                            EndColumn = mr.EndColumn
-                        }
-                    };
-                }
             }
-            else if ((cell.Merge is not null) && (cell.Merge.Range.EndRow >= insertAtRow))
+
+            if ((cell.Merge is { } merge) && (merge.Range.EndRow >= insertAtRow))
             {
-                var mr = cell.Merge.Range;
-                cell.Merge = new ReportMergeInfo
-                {
-                    OwnerCellAddress = cell.Merge.OwnerCellAddress,
-                    Range = new ReportRange
-                    {
-                        StartRow = mr.StartRow,
-                        StartColumn = mr.StartColumn,
-                        EndRow = mr.EndRow + count,
-                        EndColumn = mr.EndColumn
-                    }
-                };
+                cell.Merge = new ReportMergeInfo { Range = merge.Range.InsertRows(insertAtRow, count) };
             }
         }
 
         foreach (var mr in mergedRanges)
         {
-            var r = mr.Range;
-            if (r.StartRow >= insertAtRow)
-            {
-                mr.Range = new ReportRange
-                {
-                    StartRow = r.StartRow + count,
-                    StartColumn = r.StartColumn,
-                    EndRow = r.EndRow + count,
-                    EndColumn = r.EndColumn
-                };
-            }
-            else if (r.EndRow >= insertAtRow)
-            {
-                mr.Range = new ReportRange
-                {
-                    StartRow = r.StartRow,
-                    StartColumn = r.StartColumn,
-                    EndRow = r.EndRow + count,
-                    EndColumn = r.EndColumn
-                };
-            }
+            mr.Range = mr.Range.InsertRows(insertAtRow, count);
         }
 
         foreach (var table in tables)
         {
-            var r = table.Range;
-            if (r.StartRow >= insertAtRow)
-            {
-                table.Range = new ReportRange
-                {
-                    StartRow = r.StartRow + count,
-                    StartColumn = r.StartColumn,
-                    EndRow = r.EndRow + count,
-                    EndColumn = r.EndColumn
-                };
-            }
-            else if (r.EndRow >= insertAtRow)
-            {
-                table.Range = new ReportRange
-                {
-                    StartRow = r.StartRow,
-                    StartColumn = r.StartColumn,
-                    EndRow = r.EndRow + count,
-                    EndColumn = r.EndColumn
-                };
-            }
+            table.Range = table.Range.InsertRows(insertAtRow, count);
         }
-
-        ShiftImageRows(insertAtRow, count);
 
         for (var i = 0; i < horizontalPageBreaks.Count; i++)
         {
-            if (horizontalPageBreaks[i].Index >= insertAtRow)
+            var index = horizontalPageBreaks[i].Index;
+            if (index + 1 >= insertAtRow)
             {
-                horizontalPageBreaks[i] = new ReportPageBreak { Index = horizontalPageBreaks[i].Index + count };
+                horizontalPageBreaks[i] = new ReportPageBreak { Index = index + count };
             }
         }
 
-        if (PrintArea is not null)
+        foreach (var printArea in printAreas)
         {
-            var pa = PrintArea.Range;
-            if (pa.StartRow >= insertAtRow)
-            {
-                PrintArea = new ReportPrintArea
-                {
-                    Range = new ReportRange
-                    {
-                        StartRow = pa.StartRow + count,
-                        StartColumn = pa.StartColumn,
-                        EndRow = pa.EndRow + count,
-                        EndColumn = pa.EndColumn
-                    }
-                };
-            }
-            else if (pa.EndRow + 1 >= insertAtRow)
-            {
-                PrintArea = new ReportPrintArea
-                {
-                    Range = new ReportRange
-                    {
-                        StartRow = pa.StartRow,
-                        StartColumn = pa.StartColumn,
-                        EndRow = pa.EndRow + count,
-                        EndColumn = pa.EndColumn
-                    }
-                };
-            }
+            var range = printArea.Range;
+            printArea.Range = range.EndRow + 1 == insertAtRow ? range with { EndRow = range.EndRow + count } : range.InsertRows(insertAtRow, count);
         }
 
-        if (UsedRange.EndRow + 1 >= insertAtRow)
-        {
-            var u = UsedRange;
-            UsedRange = new ReportRange
-            {
-                StartRow = u.StartRow >= insertAtRow ? u.StartRow + count : u.StartRow,
-                StartColumn = u.StartColumn,
-                EndRow = u.EndRow + count,
-                EndColumn = u.EndColumn
-            };
-        }
+        TitleRows = TitleRows?.InsertRows(insertAtRow, count);
 
         InvalidateLayout();
     }
@@ -767,6 +975,9 @@ internal sealed class ReportSheet
         {
             return;
         }
+
+        DeleteDrawingRows(images, startRow, endRow);
+        DeleteDrawingRows(unsupportedDrawings, startRow, endRow);
 
         var count = endRow - startRow + 1;
 
@@ -785,295 +996,138 @@ internal sealed class ReportSheet
             if (cell.Row > endRow)
             {
                 cell.Row -= count;
-                if (cell.Merge is not null)
-                {
-                    var mr = cell.Merge.Range;
-                    cell.Merge = new ReportMergeInfo
-                    {
-                        OwnerCellAddress = AddressHelper.ToAddress(Math.Max(1, mr.StartRow - count), mr.StartColumn),
-                        Range = new ReportRange
-                        {
-                            StartRow = Math.Max(1, mr.StartRow - count),
-                            StartColumn = mr.StartColumn,
-                            EndRow = mr.EndRow - count,
-                            EndColumn = mr.EndColumn
-                        }
-                    };
-                }
+            }
+
+            if ((cell.Merge is { } merge) && (merge.Range.EndRow >= startRow))
+            {
+                cell.Merge = merge.Range.DeleteRows(startRow, endRow) is { IsSingleCell: false } range ? new ReportMergeInfo { Range = range } : null;
             }
         }
 
         for (var i = mergedRanges.Count - 1; i >= 0; i--)
         {
-            var mr = mergedRanges[i].Range;
-
-            if (mr.EndRow < startRow)
+            if (mergedRanges[i].Range.DeleteRows(startRow, endRow) is { IsSingleCell: false } range)
             {
-                continue;
-            }
-
-            if (mr.StartRow > endRow)
-            {
-                mergedRanges[i].Range = new ReportRange
-                {
-                    StartRow = mr.StartRow - count,
-                    StartColumn = mr.StartColumn,
-                    EndRow = mr.EndRow - count,
-                    EndColumn = mr.EndColumn
-                };
-            }
-            else if ((mr.StartRow >= startRow) && (mr.EndRow <= endRow))
-            {
-                mergedRanges.RemoveAt(i);
+                mergedRanges[i].Range = range;
             }
             else
             {
-                var overlap = Math.Min(mr.EndRow, endRow) - Math.Max(mr.StartRow, startRow) + 1;
-                var newStartRow = mr.StartRow < startRow ? mr.StartRow : startRow;
-                var newEndRow = mr.EndRow - overlap;
-                if (newEndRow < newStartRow)
-                {
-                    mergedRanges.RemoveAt(i);
-                }
-                else
-                {
-                    mergedRanges[i].Range = new ReportRange
-                    {
-                        StartRow = newStartRow,
-                        StartColumn = mr.StartColumn,
-                        EndRow = newEndRow,
-                        EndColumn = mr.EndColumn
-                    };
-                }
+                mergedRanges.RemoveAt(i);
             }
         }
 
         for (var i = tables.Count - 1; i >= 0; i--)
         {
-            var tr = tables[i].Range;
-
-            if (tr.EndRow < startRow)
+            if (tables[i].Range.DeleteRows(startRow, endRow) is { } range)
             {
-                continue;
-            }
-
-            if (tr.StartRow > endRow)
-            {
-                tables[i].Range = new ReportRange
-                {
-                    StartRow = tr.StartRow - count,
-                    StartColumn = tr.StartColumn,
-                    EndRow = tr.EndRow - count,
-                    EndColumn = tr.EndColumn
-                };
-            }
-            else if ((tr.StartRow >= startRow) && (tr.EndRow <= endRow))
-            {
-                tables.RemoveAt(i);
+                tables[i].Range = range;
             }
             else
             {
-                var overlap = Math.Min(tr.EndRow, endRow) - Math.Max(tr.StartRow, startRow) + 1;
-                var newStartRow = tr.StartRow < startRow ? tr.StartRow : startRow;
-                var newEndRow = tr.EndRow - overlap;
-                if (newEndRow < newStartRow)
-                {
-                    tables.RemoveAt(i);
-                }
-                else
-                {
-                    tables[i].Range = new ReportRange
-                    {
-                        StartRow = newStartRow,
-                        StartColumn = tr.StartColumn,
-                        EndRow = newEndRow,
-                        EndColumn = tr.EndColumn
-                    };
-                }
-            }
-        }
-
-        for (var i = images.Count - 1; i >= 0; i--)
-        {
-            var img = images[i];
-            var fromRow = TryParseRow(img.FromCellAddress);
-            if (fromRow is null)
-            {
-                continue;
-            }
-
-            if ((fromRow.Value >= startRow) && (fromRow.Value <= endRow))
-            {
-                images.RemoveAt(i);
-                continue;
-            }
-
-            if (fromRow.Value > endRow)
-            {
-                img.FromCellAddress = ReplaceRow(img.FromCellAddress, fromRow.Value - count);
-            }
-
-            if ((img.ToCellAddress is { } toAddress) && (TryParseRow(toAddress) is { } toRow) && (toRow >= startRow))
-            {
-                img.ToCellAddress = ReplaceRow(toAddress, toRow > endRow ? toRow - count : startRow - 1);
+                tables.RemoveAt(i);
             }
         }
 
         for (var i = horizontalPageBreaks.Count - 1; i >= 0; i--)
         {
-            var idx = horizontalPageBreaks[i].Index;
-            if ((idx >= startRow) && (idx <= endRow))
+            var index = horizontalPageBreaks[i].Index;
+            if (index >= endRow)
+            {
+                horizontalPageBreaks[i] = new ReportPageBreak { Index = index - count };
+            }
+            else if (index + 1 >= startRow)
             {
                 horizontalPageBreaks.RemoveAt(i);
             }
-            else if (idx > endRow)
+        }
+
+        for (var i = printAreas.Count - 1; i >= 0; i--)
+        {
+            if (printAreas[i].Range.DeleteRows(startRow, endRow) is { } range)
             {
-                horizontalPageBreaks[i] = new ReportPageBreak { Index = idx - count };
+                printAreas[i].Range = range;
+            }
+            else
+            {
+                printAreas.RemoveAt(i);
             }
         }
 
-        if (PrintArea is not null)
-        {
-            var pa = PrintArea.Range;
-            if (pa.StartRow > endRow)
-            {
-                PrintArea = new ReportPrintArea
-                {
-                    Range = new ReportRange
-                    {
-                        StartRow = pa.StartRow - count,
-                        StartColumn = pa.StartColumn,
-                        EndRow = pa.EndRow - count,
-                        EndColumn = pa.EndColumn
-                    }
-                };
-            }
-            else if (pa.EndRow >= startRow)
-            {
-                var newStartRow = Math.Min(pa.StartRow, startRow);
-                PrintArea = new ReportPrintArea
-                {
-                    Range = new ReportRange
-                    {
-                        StartRow = newStartRow,
-                        StartColumn = pa.StartColumn,
-                        EndRow = Math.Max(newStartRow, pa.EndRow > endRow ? pa.EndRow - count : startRow - 1),
-                        EndColumn = pa.EndColumn
-                    }
-                };
-            }
-        }
-
-        var u = UsedRange;
-        if (u.StartRow > endRow)
-        {
-            UsedRange = new ReportRange
-            {
-                StartRow = u.StartRow - count,
-                StartColumn = u.StartColumn,
-                EndRow = u.EndRow - count,
-                EndColumn = u.EndColumn
-            };
-        }
-        else if (u.EndRow >= startRow)
-        {
-            var newStartRow = Math.Min(u.StartRow, startRow);
-            UsedRange = new ReportRange
-            {
-                StartRow = newStartRow,
-                StartColumn = u.StartColumn,
-                EndRow = Math.Max(newStartRow, u.EndRow > endRow ? u.EndRow - count : startRow - 1),
-                EndColumn = u.EndColumn
-            };
-        }
+        TitleRows = TitleRows?.DeleteRows(startRow, endRow);
 
         InvalidateLayout();
     }
 
-    // Copies the contents (cells, row height, and single-row merges) of sourceRow into destinationRow.
-    public void CopyRowContent(int sourceRow, int destinationRow)
+    private void DeleteDrawingRows<T>(List<T> drawings, int startRow, int endRow)
+        where T : ReportDrawing
     {
-        if (sourceRow == destinationRow)
+        for (var i = drawings.Count - 1; i >= 0; i--)
         {
-            return;
+            if (!TryDeleteDrawingRows(drawings[i], startRow, endRow))
+            {
+                drawings.RemoveAt(i);
+            }
+        }
+    }
+
+    private bool TryDeleteDrawingRows(ReportDrawing drawing, int startRow, int endRow)
+    {
+        FixDrawing(drawing, startRow);
+        if (TryParseRow(drawing.FromCellAddress) is not { } fromRow)
+        {
+            return true;
         }
 
-        cells.RemoveAll(c => c.Row == destinationRow);
-        mergedRanges.RemoveAll(mr => (mr.Range.StartRow == destinationRow) && (mr.Range.EndRow == destinationRow));
-
-        var source = GetRowDefinition(sourceRow);
-        var destination = GetRowDefinition(destinationRow);
-        if ((source is not null) && (destination is not null))
+        if ((fromRow >= startRow) && (fromRow <= endRow))
         {
-            destination.HeightPoint = source.HeightPoint;
+            return false;
         }
 
-        foreach (var cell in cells.Where(c => c.Row == sourceRow).ToList())
+        var count = endRow - startRow + 1;
+        if (fromRow > endRow)
         {
-            var translatedMerge = TranslateMergeForRowCopy(cell.Merge, destinationRow);
-            cells.Add(new ReportCell
-            {
-                Row = destinationRow,
-                Column = cell.Column,
-                Value = cell.Value,
-                DisplayText = cell.DisplayText,
-                Style = cell.Style,
-                Merge = translatedMerge
-            });
+            drawing.FromCellAddress = ReplaceRow(drawing.FromCellAddress, fromRow - count);
+        }
 
-            if ((translatedMerge is { } moved) &&
-                (moved.Range.StartRow == moved.Range.EndRow) &&
-                (cell.Column == moved.Range.StartColumn))
+        if ((drawing.ToCellAddress is { } toAddress) && (TryParseRow(toAddress) is { } toRow) && (toRow >= startRow) && (toRow < AddressHelper.MaxRow))
+        {
+            if (toRow > endRow)
             {
-                mergedRanges.Add(new ReportMergedRange { Range = moved.Range });
+                drawing.ToCellAddress = ReplaceRow(toAddress, toRow - count);
+            }
+            else
+            {
+                drawing.ToCellAddress = ReplaceRow(toAddress, drawing is ReportImage { InCell: true } ? startRow - 1 : startRow);
+                drawing.ToOffset = drawing.ToOffset with { Y = 0d };
             }
         }
 
-        InvalidateLayout();
+        return true;
     }
 
-    private static ReportMergeInfo? TranslateMergeForRowCopy(ReportMergeInfo? merge, int destinationRow)
-    {
-        if (merge is null)
-        {
-            return null;
-        }
+    public ReportSheet Clone(string newName) => CloneCore(newName, false);
 
-        var range = merge.Range;
-        if (range.StartRow == range.EndRow)
-        {
-            return new ReportMergeInfo
-            {
-                OwnerCellAddress = AddressHelper.ToAddress(destinationRow, range.StartColumn),
-                Range = new ReportRange
-                {
-                    StartRow = destinationRow,
-                    StartColumn = range.StartColumn,
-                    EndRow = destinationRow,
-                    EndColumn = range.EndColumn
-                }
-            };
-        }
+    public ReportSheet DeepClone() => CloneCore(Name, IsHidden);
 
-        return range.Contains(destinationRow, range.StartColumn) ? merge.DeepClone() : null;
-    }
-
-    public ReportSheet Clone(string newName) => CloneCore(newName);
-
-    public ReportSheet DeepClone() => CloneCore(Name);
-
-    private ReportSheet CloneCore(string targetName)
+    private ReportSheet CloneCore(string targetName, bool isHidden)
     {
         EnsureLayout();
         var copy = new ReportSheet
         {
             Name = targetName,
-            UsedRange = UsedRange,
+            TemplateIndex = TemplateIndex,
+            IsHidden = isHidden,
             PageSetup = PageSetup.DeepClone(),
             HeaderFooter = HeaderFooter.DeepClone(),
-            PrintArea = PrintArea?.DeepClone(),
+            TitleRows = TitleRows,
+            TitleColumns = TitleColumns,
+            UnsupportedSettings = UnsupportedSettings,
             ShowGridLines = ShowGridLines,
-            DefaultRowHeightPoint = DefaultRowHeightPoint
+            ColumnBands = ColumnBands,
+            DefaultCellStyle = DefaultCellStyle,
+            DefaultColumnWidthPoint = DefaultColumnWidthPoint,
+            DefaultRowHeightPoint = DefaultRowHeightPoint,
+            HidesUndefinedRows = HidesUndefinedRows
         };
 
         foreach (var row in rows)
@@ -1083,7 +1137,8 @@ internal sealed class ReportSheet
                 Index = row.Index,
                 HeightPoint = row.HeightPoint,
                 IsHidden = row.IsHidden,
-                OutlineLevel = row.OutlineLevel
+                OutlineLevel = row.OutlineLevel,
+                Style = row.Style
             });
         }
 
@@ -1128,18 +1183,17 @@ internal sealed class ReportSheet
 
         foreach (var img in images)
         {
-            copy.AddImage(new ReportImage
-            {
-                Name = img.Name,
-                FromCellAddress = img.FromCellAddress,
-                ToCellAddress = img.ToCellAddress,
-                Offset = img.Offset,
-                WidthPoint = img.WidthPoint,
-                HeightPoint = img.HeightPoint,
-                InCell = img.InCell,
-                Fit = img.Fit,
-                ImageBytes = img.ImageBytes
-            });
+            copy.AddImage(img with { });
+        }
+
+        foreach (var drawing in unsupportedDrawings)
+        {
+            copy.AddUnsupportedDrawing(drawing with { });
+        }
+
+        foreach (var printArea in printAreas)
+        {
+            copy.AddPrintArea(printArea.DeepClone());
         }
 
         foreach (var pb in horizontalPageBreaks)
@@ -1168,24 +1222,39 @@ internal sealed class ReportSheet
         return copy;
     }
 
-    private void ShiftImageRows(int insertAtRow, int count)
+    private void ShiftDrawingRows<T>(List<T> drawings, int insertAtRow, int count)
+        where T : ReportDrawing
     {
-        foreach (var img in images)
+        foreach (var drawing in drawings)
         {
-            var fromRow = TryParseRow(img.FromCellAddress);
+            FixDrawing(drawing, insertAtRow);
+            var fromRow = TryParseRow(drawing.FromCellAddress);
             if (fromRow >= insertAtRow)
             {
-                img.FromCellAddress = ReplaceRow(img.FromCellAddress, fromRow.Value + count);
+                drawing.FromCellAddress = ReplaceRow(drawing.FromCellAddress, fromRow.Value + count);
             }
 
-            if (img.ToCellAddress is not null)
+            if (drawing.ToCellAddress is not null)
             {
-                var toRow = TryParseRow(img.ToCellAddress);
-                if (toRow >= insertAtRow)
+                var toRow = TryParseRow(drawing.ToCellAddress);
+                if ((toRow >= insertAtRow) && (toRow < AddressHelper.MaxRow))
                 {
-                    img.ToCellAddress = ReplaceRow(img.ToCellAddress, toRow.Value + count);
+                    drawing.ToCellAddress = ReplaceRow(drawing.ToCellAddress, toRow.Value + count);
                 }
             }
+        }
+    }
+
+    private void FixDrawing(ReportDrawing drawing, int changedRow)
+    {
+        if ((drawing.Placement == ReportDrawingPlacement.TwoCell) || (drawing.ToCellAddress is not { } toAddress) || (TryParseRow(toAddress) < changedRow))
+        {
+            return;
+        }
+
+        if ((drawing.Placement == ReportDrawingPlacement.Absolute) || (TryParseRow(drawing.FromCellAddress) < changedRow))
+        {
+            DrawingPlacement.FixBounds(this, drawing);
         }
     }
 

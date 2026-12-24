@@ -6,7 +6,10 @@ public enum ReportRenderWarningKind
 {
     ImageDecodeFailed,
     MissingGlyph,
-    FontEmbeddingRestricted
+    FontEmbeddingRestricted,
+    UnsupportedDrawing,
+    UnsupportedPageSetup,
+    TextClipped
 }
 
 [ExcludeFromCodeCoverage]

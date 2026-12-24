@@ -20,8 +20,13 @@ internal sealed class TestFontResolver : IReportFontResolver
     private readonly ReadOnlyMemory<byte> fontData;
 
     public TestFontResolver(string fontFilePath)
+        : this(File.ReadAllBytes(fontFilePath))
     {
-        fontData = File.ReadAllBytes(fontFilePath);
+    }
+
+    public TestFontResolver(ReadOnlyMemory<byte> fontData)
+    {
+        this.fontData = fontData;
     }
 
     public FontResolveInfo? ResolveTypeface(string familyName, bool bold, bool italic)

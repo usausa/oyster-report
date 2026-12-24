@@ -346,6 +346,38 @@ public sealed partial class FeatureTests
         Assert.Contains("f", operators.Skip(imageIndex + 1));
     }
 
+    [Theory]
+    [InlineData(null, null, 1)]
+    [InlineData(3, null, 0)]
+    [InlineData(null, 2, 0)]
+    public void ImageInCellShouldNotBeRenderedOnHiddenCell(int? hiddenRow, int? hiddenColumn, int expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = "Report";
+            sheet.Cell("C5").Value = "End";
+            if (hiddenRow is { } row)
+            {
+                sheet.Row(row).Hide();
+            }
+
+            if (hiddenColumn is { } column)
+            {
+                sheet.Column(column).Hide();
+            }
+        });
+        using var workbook = new TemplateWorkbook(stream);
+
+        // Act
+        workbook.GetSheet("Report").SetCellImage(3, 2, CreatePng(SKColors.Black));
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(ImageInCellShouldNotBeRenderedOnHiddenCell)}_{hiddenRow}_{hiddenColumn}", workbook);
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetImageCount(pdfBytes, 1));
+    }
+
     [Fact]
     public void ImageShouldReplacePlaceholderInEachCopiedRow()
     {
@@ -414,8 +446,10 @@ public sealed partial class FeatureTests
         Assert.Equal("C3", image.ToCellAddress);
     }
 
-    [Fact]
-    public void ImageShouldShrinkWhenRowsInsideItsCellsAreDeleted()
+    [Theory]
+    [InlineData(3, 4)]
+    [InlineData(4, 5)]
+    public void ImageShouldShrinkWhenRowsInsideItsCellsAreDeleted(int startRow, int endRow)
     {
         // Arrange
         using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
@@ -430,7 +464,7 @@ public sealed partial class FeatureTests
         sheet.ReplacePlaceholderWithImage("QR", CreatePng(SKColors.Black));
 
         // Act
-        sheet.DeleteRows(3, 4);
+        sheet.DeleteRows(startRow, endRow);
 
         // Assert
         var image = Assert.Single(sheet.UnderlyingSheet.Images);
@@ -444,7 +478,7 @@ public sealed partial class FeatureTests
         // Arrange
         using var stream = CreateNamedImageWorkbook();
         using var workbook = new TemplateWorkbook(stream);
-        var frame = workbook.ReportWorkbook.Sheets[0].Images[0];
+        var frame = ComposeFirstPage(workbook).Images[0].Bounds;
 
         // Act
         var count = workbook.ReplaceImage("Stamp", CreatePng(SKColors.Red, 4));
@@ -453,8 +487,8 @@ public sealed partial class FeatureTests
         // Assert: the 2:1 image is scaled to the frame width
         Assert.Equal(1, count);
         var image = Assert.Single(TestHelper.GetImageBounds(pdfBytes, 1));
-        Assert.Equal(frame.WidthPoint, image.Width, 2);
-        Assert.Equal(frame.WidthPoint / 2, image.Height, 2);
+        Assert.Equal(frame.Width, image.Width, 2);
+        Assert.Equal(frame.Width / 2, image.Height, 2);
     }
 
     [Fact]
@@ -496,7 +530,10 @@ public sealed partial class FeatureTests
         });
 
     private static ReportRect GetCellBounds(TemplateWorkbook workbook, string address) =>
-        PdfRenderPlanner.BuildPlan(workbook.ReportWorkbook)[0].Pages[0].Cells.Single(x => x.CellAddress == address).OuterBounds;
+        ComposeFirstPage(workbook).Cells.Single(x => x.CellAddress == address).OuterBounds;
+
+    private static (IReadOnlyList<PdfCellRenderInfo> Cells, IReadOnlyList<PdfImageRenderInfo> Images) ComposeFirstPage(TemplateWorkbook workbook) =>
+        TestHelper.ComposePage(workbook.ReportWorkbook.Sheets[0], PdfRenderPlanner.BuildPlan(workbook.ReportWorkbook)[0]);
 
     private static byte[] GenerateImagePdf(params (byte[] Image, string Sheet, string Cell)[] placements)
     {

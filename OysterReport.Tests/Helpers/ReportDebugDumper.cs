@@ -18,7 +18,7 @@ internal sealed class ReportDebugDumper
 
     public void DumpPdfPreparation(ReportRenderContext context, Stream output, ReportDumpFormat format = ReportDumpFormat.Json)
     {
-        var payload = DumpPayloadFactory.CreatePdfPreparationPayload(context.Workbook, context.SheetPlans);
+        var payload = DumpPayloadFactory.CreatePdfPreparationPayload(context);
         WritePayload(output, payload, format, "PdfPreparation");
     }
 

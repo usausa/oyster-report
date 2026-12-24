@@ -12,7 +12,7 @@ internal sealed record FontEntry(
     double Size,
     bool Bold,
     bool Italic,
-    bool Underline,
+    UnderlineStyle Underline,
     bool Strike,
     string ColorHex);
 
@@ -44,7 +44,11 @@ internal sealed record CellXfEntry(
     bool ApplyBorder,
     HorizontalAlignment Horizontal,
     VerticalAlignment Vertical,
-    bool WrapText);
+    bool WrapText,
+    int Indent = 0,
+    TextDirection Direction = TextDirection.Horizontal,
+    bool ShrinkToFit = false,
+    bool JustifiesLastLine = false);
 // ReSharper restore NotAccessedPositionalProperty.Global
 
 internal sealed class StyleCatalog
@@ -112,7 +116,7 @@ internal sealed class StyleCatalog
         if (styles is null)
         {
             return new StyleCatalog(
-                [new FontEntry("Calibri", 11, false, false, false, false, "#FF000000")],
+                [new FontEntry("Calibri", 11, false, false, UnderlineStyle.None, false, "#FF000000")],
                 [new FillEntry(FillPattern.None, "#00000000", "#00000000", null, null, 0)],
                 [EmptyBorder()],
                 [new CellXfEntry(0, 0, 0, 0, false, false, false, HorizontalAlignment.General, VerticalAlignment.Bottom, false)],
@@ -129,9 +133,17 @@ internal sealed class StyleCatalog
         var cellXfs = ReadCellXfs(styles).ToArray();
         var customFormats = ReadCustomNumberFormats(styles);
 
-        var defaultFont = fonts.Length > 0 ? fonts[0] : new FontEntry("Calibri", 11, false, false, false, false, "#FF000000");
+        var defaultFontId = ResolveDefaultFontId(styles);
+        var defaultFont = defaultFontId < fonts.Length ? fonts[defaultFontId] : new FontEntry("Calibri", 11, false, false, UnderlineStyle.None, false, "#FF000000");
 
         return new StyleCatalog(fonts, fills, borders, cellXfs, customFormats, resolver, defaultFont.Name, defaultFont.Size, isJapanese);
+    }
+
+    private static int ResolveDefaultFontId(Stylesheet styles)
+    {
+        var normalStyle = styles.CellStyles?.Elements<CellStyle>().FirstOrDefault(static x => x.BuiltinId?.Value == 0u);
+        var format = styles.CellStyleFormats?.Elements<CellFormat>().ElementAtOrDefault((int)(normalStyle?.FormatId?.Value ?? 0u));
+        return (int)(format?.FontId?.Value ?? 0u);
     }
 
     public ExcelFormatCode GetFormatCode(int numFmtId)
@@ -163,6 +175,34 @@ internal sealed class StyleCatalog
         return code;
     }
 
+    public static bool HasRunFormat(RstType item) =>
+        (item.Text is null) && item.Elements<Run>().Any(static x => x.RunProperties is { HasChildren: true });
+
+    public ReportFont? ResolveRunFont(RstType item)
+    {
+        if (item.Text is not null)
+        {
+            return null;
+        }
+
+        var runs = item.Elements<Run>().Where(static x => !String.IsNullOrEmpty(x.Text?.Text)).Select(CreateRunFont).Distinct().Take(2).ToList();
+        return runs is [{ } font] ? font : null;
+    }
+
+    private ReportFont? CreateRunFont(Run run) =>
+        run.RunProperties is { HasChildren: true } properties
+            ? new ReportFont
+            {
+                Name = properties.GetFirstChild<RunFont>()?.Val?.Value ?? DefaultFontName,
+                Size = properties.GetFirstChild<FontSize>()?.Val?.Value ?? DefaultFontSize,
+                Bold = IsEnabled(properties.GetFirstChild<Bold>()),
+                Italic = IsEnabled(properties.GetFirstChild<Italic>()),
+                Underline = EnumMaps.ToUnderlineStyle(properties.GetFirstChild<Underline>()),
+                Strikeout = IsEnabled(properties.GetFirstChild<Strike>()),
+                ColorHex = ColorResolver.Resolve(properties.GetFirstChild<Color>(), "#FF000000")
+            }
+            : null;
+
     private static IEnumerable<FontEntry> ReadFonts(Stylesheet styles, ColorResolver resolver)
     {
         if (styles.Fonts is null)
@@ -174,14 +214,12 @@ internal sealed class StyleCatalog
         {
             var name = f.FontName?.Val?.Value ?? "Calibri";
             var size = f.FontSize?.Val?.Value ?? 11d;
-            var bold = (f.Bold is not null) && (f.Bold.Val?.Value ?? true);
-            var italic = (f.Italic is not null) && (f.Italic.Val?.Value ?? true);
-            var underline = f.Underline is not null;
-            var strike = (f.Strike is not null) && (f.Strike.Val?.Value ?? true);
             var colorHex = resolver.Resolve(f.Color, "#FF000000");
-            yield return new FontEntry(name, size, bold, italic, underline, strike, colorHex);
+            yield return new FontEntry(name, size, IsEnabled(f.Bold), IsEnabled(f.Italic), EnumMaps.ToUnderlineStyle(f.Underline), IsEnabled(f.Strike), colorHex);
         }
     }
+
+    private static bool IsEnabled(BooleanPropertyType? property) => (property is not null) && (property.Val?.Value ?? true);
 
     private static IEnumerable<FillEntry> ReadFills(Stylesheet styles)
     {
@@ -250,7 +288,11 @@ internal sealed class StyleCatalog
                 xf.ApplyBorder?.Value ?? false,
                 EnumMaps.ToHorizontalAlignment(xf.Alignment?.Horizontal?.Value),
                 EnumMaps.ToVerticalAlignment(xf.Alignment?.Vertical?.Value),
-                xf.Alignment?.WrapText?.Value ?? false);
+                xf.Alignment?.WrapText?.Value ?? false,
+                (int)(xf.Alignment?.Indent?.Value ?? 0u),
+                EnumMaps.ToTextDirection(xf.Alignment?.TextRotation?.Value),
+                xf.Alignment?.ShrinkToFit?.Value ?? false,
+                xf.Alignment?.JustifyLastLine?.Value ?? false);
         }
     }
 

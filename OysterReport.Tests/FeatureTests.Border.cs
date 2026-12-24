@@ -207,6 +207,53 @@ public sealed partial class FeatureTests
         Assert.False(IsFilled(rects, bounds.Right + 0.1, bounds.Bottom));
     }
 
+    [Theory]
+    [InlineData(2, new int[0])]
+    [InlineData(null, new[] { 2 })]
+    public void BorderShouldNotBeRenderedOnHiddenCell(int? hiddenRow, int[] hiddenColumns)
+    {
+        // Arrange
+        using var stream = CreatePagingWorkbook(
+            3,
+            3,
+            sheet =>
+            {
+                sheet.Cell("B2").Style.Border.OutsideBorder = XLBorderStyleValues.Thick;
+                sheet.Cell("B2").Style.Border.OutsideBorderColor = XLColor.Blue;
+                if (hiddenRow is { } row)
+                {
+                    sheet.Row(row).Hide();
+                }
+            },
+            document => HideColumns(document, hiddenColumns));
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(BorderShouldNotBeRenderedOnHiddenCell)}_{hiddenRow}", stream);
+
+        // Assert
+        Assert.Empty(TestHelper.GetFilledRects(pdfBytes, 1, (0d, 0d, 1d)));
+    }
+
+    [Fact]
+    public void BorderShouldNotJoinLinesOfPreviousPage()
+    {
+        // Arrange: A9 is at the place of A1 on the second page
+        using var stream = CreatePagingWorkbook(9, 1, static sheet =>
+        {
+            sheet.Cell("A1").Style.Border.OutsideBorder = XLBorderStyleValues.Thick;
+            sheet.Cell("A9").Style.Border.TopBorder = XLBorderStyleValues.Thin;
+            sheet.Cell("A9").Style.Border.TopBorderColor = XLColor.Blue;
+        });
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(BorderShouldNotJoinLinesOfPreviousPage), stream);
+
+        // Assert
+        var line = Assert.Single(TestHelper.GetFilledRects(pdfBytes, 2, (0d, 0d, 1d)));
+        Assert.Equal(36d, line.X, 2);
+        Assert.Equal(110.4d, line.Width, 2);
+    }
+
     private static bool IsFilled(IEnumerable<ReportRect> rects, double x, double y) =>
         rects.Any(r => (r.X <= x) && (x <= r.Right) && (r.Y <= y) && (y <= r.Bottom));
 }

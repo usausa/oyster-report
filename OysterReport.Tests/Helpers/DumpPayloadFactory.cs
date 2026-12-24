@@ -1,10 +1,13 @@
 namespace OysterReport.Tests.Helpers;
 
+using System.Text.Json.Serialization;
+
 internal static class DumpPayloadFactory
 {
     public static readonly JsonSerializerOptions SerializerOptions = new()
     {
-        WriteIndented = true
+        WriteIndented = true,
+        Converters = { new CellTextConverter() }
     };
 
     public static object CreateWorkbookPayload(ReportWorkbook workbook) =>
@@ -15,13 +18,11 @@ internal static class DumpPayloadFactory
             Sheets = workbook.Sheets.Select(sheet => new
             {
                 sheet.Name,
-                UsedRange = sheet.UsedRange.ToString(),
                 sheet.ShowGridLines,
                 Rows = sheet.Rows.Select(row => new
                 {
                     row.Index,
                     row.HeightPoint,
-                    row.TopPoint,
                     row.IsHidden,
                     row.OutlineLevel
                 }),
@@ -29,7 +30,6 @@ internal static class DumpPayloadFactory
                 {
                     column.Index,
                     column.WidthPoint,
-                    column.LeftPoint,
                     column.IsHidden,
                     column.OutlineLevel,
                     column.OriginalExcelWidth
@@ -45,17 +45,17 @@ internal static class DumpPayloadFactory
                 sheet.Images,
                 sheet.PageSetup,
                 sheet.HeaderFooter,
-                sheet.PrintArea,
+                sheet.PrintAreas,
                 sheet.HorizontalPageBreaks,
                 sheet.VerticalPageBreaks
             })
         };
 
-    public static object CreatePdfPreparationPayload(ReportWorkbook workbook, object renderPlan) =>
+    public static object CreatePdfPreparationPayload(ReportRenderContext context) =>
         new
         {
-            Workbook = CreateWorkbookPayload(workbook),
-            RenderPlan = renderPlan,
+            Workbook = CreateWorkbookPayload(context.Workbook),
+            RenderPlan = context.SheetPlans.Select((x, i) => CreateSheetPlanPayload(context.Workbook.Sheets[i], x)),
             Environment = new
             {
                 OperatingSystem = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
@@ -64,4 +64,34 @@ internal static class DumpPayloadFactory
                 Framework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription
             }
         };
+
+    private static object CreateSheetPlanPayload(ReportSheet sheet, PdfRenderSheetPlan sheetPlan) =>
+        new
+        {
+            sheetPlan.SheetName,
+            sheetPlan.FileName,
+            Pages = sheetPlan.Pages.Select((page, i) =>
+            {
+                var (cells, images) = TestHelper.ComposePage(sheet, sheetPlan, i);
+                return new
+                {
+                    page.PageNumber,
+                    page.TotalPages,
+                    page.PageBounds,
+                    page.PrintableBounds,
+                    page.Scale,
+                    page.HeaderFooter,
+                    Cells = cells,
+                    Images = images
+                };
+            })
+        };
+
+    private sealed class CellTextConverter : JsonConverter<CellText>
+    {
+        public override CellText Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, CellText value, JsonSerializerOptions options) =>
+            JsonSerializer.Serialize(writer, new { value.Text, value.Direction, Runs = value.Runs.ToArray(), value.Rules, value.HasHiddenLine }, options);
+    }
 }

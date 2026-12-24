@@ -98,12 +98,14 @@ public sealed class InternalPipelineTests
         // Act
         var baselinePage = Assert.Single(baselineContext.SheetPlans[0].Pages);
         var resolvedPage = Assert.Single(resolvedContext.SheetPlans[0].Pages);
+        var baselineCell = TestHelper.ComposePage(baselineContext.Workbook.Sheets[0], baselineContext.SheetPlans[0]).Cells[0];
+        var resolvedCell = TestHelper.ComposePage(resolvedContext.Workbook.Sheets[0], resolvedContext.SheetPlans[0]).Cells[0];
 
         // Assert
         Assert.Equal(baselinePage.PrintableBounds.X, resolvedPage.PrintableBounds.X, 3);
         Assert.Equal(baselinePage.PrintableBounds.Width, resolvedPage.PrintableBounds.Width, 3);
-        Assert.Equal(baselinePage.Cells[0].OuterBounds.X, resolvedPage.Cells[0].OuterBounds.X, 3);
-        Assert.Equal(baselinePage.Cells[0].OuterBounds.Width, resolvedPage.Cells[0].OuterBounds.Width, 3);
+        Assert.Equal(baselineCell.OuterBounds.X, resolvedCell.OuterBounds.X, 3);
+        Assert.Equal(baselineCell.OuterBounds.Width, resolvedCell.OuterBounds.Width, 3);
     }
 
     [Fact]
@@ -150,10 +152,12 @@ public sealed class InternalPipelineTests
         // Act
         using var template = new TemplateWorkbook(stream);
         var renderPlan = PdfRenderPlanner.BuildPlan(template.ReportWorkbook);
-        var cell = renderPlan[0].Pages[0].Cells.Single(info => info.CellAddress == "A1");
+        var page = renderPlan[0].Pages[0];
+        var cell = TestHelper.ComposePage(template.ReportWorkbook.Sheets[0], renderPlan[0]).Cells.Single(static x => x.CellAddress == "A1");
 
         // Assert
-        Assert.Equal(cell.OuterBounds.Height, cell.ContentBounds.Height, 3);
+        Assert.NotNull(cell.Text);
+        Assert.Equal(cell.OuterBounds.Height, cell.Text.Height * page.PointsPerDot, 3);
     }
 
     [Fact]

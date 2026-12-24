@@ -3,6 +3,7 @@ namespace OysterReport;
 using System.IO.Compression;
 
 using OysterReport.Internal;
+using OysterReport.Internal.Pdf;
 
 public sealed class OysterReportEngine
 {
@@ -29,7 +30,8 @@ public sealed class OysterReportEngine
     internal ReportRenderContext CreateRenderContext(TemplateWorkbook template)
     {
         var workbook = template.ReportWorkbook;
-        return CreateRenderContext(workbook, PdfRenderPlanner.BuildPlan(workbook, RenderingOptions));
+        var fonts = CreateFontManager();
+        return CreateRenderContext(workbook, PdfRenderPlanner.BuildPlan(workbook, RenderingOptions, fonts: fonts), fonts);
     }
 
     public void GeneratePdf(IEnumerable<TemplateWorkbook> workbooks, Stream output)
@@ -52,7 +54,8 @@ public sealed class OysterReportEngine
             combinedWorkbook.AddSheet(sheet);
         }
 
-        return CreateRenderContext(combinedWorkbook, PdfRenderPlanner.BuildPlan(documents, RenderingOptions));
+        var fonts = CreateFontManager();
+        return CreateRenderContext(combinedWorkbook, PdfRenderPlanner.BuildPlan(documents, RenderingOptions, fonts: fonts), fonts);
     }
 
     public void GeneratePdf(TemplateSheet sheet, Stream output)
@@ -70,15 +73,19 @@ public sealed class OysterReportEngine
         };
         singleSheetWorkbook.AddSheet(template.UnderlyingSheet);
 
-        return CreateRenderContext(singleSheetWorkbook, PdfRenderPlanner.BuildPlan(singleSheetWorkbook, RenderingOptions));
+        var fonts = CreateFontManager();
+        return CreateRenderContext(singleSheetWorkbook, PdfRenderPlanner.BuildPlan(singleSheetWorkbook, RenderingOptions, includesHidden: true, fonts), fonts);
     }
 
-    private ReportRenderContext CreateRenderContext(ReportWorkbook workbook, IReadOnlyList<PdfRenderSheetPlan> sheetPlans) =>
+    private PdfFontManager CreateFontManager() => new(FontResolver, FontLocator.Create(RenderingOptions));
+
+    private ReportRenderContext CreateRenderContext(ReportWorkbook workbook, IReadOnlyList<PdfRenderSheetPlan> sheetPlans, PdfFontManager fonts) =>
         new()
         {
             Workbook = workbook,
             SheetPlans = sheetPlans,
             FontResolver = FontResolver,
+            Fonts = fonts,
             RenderingOptions = RenderingOptions,
             EmbedDocumentMetadata = EmbedDocumentMetadata,
             CompressContentStreams = CompressContentStreams,

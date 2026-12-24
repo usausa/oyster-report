@@ -203,25 +203,20 @@ public sealed class TemplateSheet
 
     private void SetCellValueCore(int row, int column, string value)
     {
-        var cell = UnderlyingSheet.FindCell(row, column);
-        if (cell is null)
-        {
-            cell = new ReportCell { Row = row, Column = column };
-            UnderlyingSheet.AddCell(cell);
-            UnderlyingSheet.EnsureRowDefinition(row);
-        }
-        SetCellText(cell, value);
+        SetCellText(UnderlyingSheet.GetOrAddCell(row, column), value);
     }
 
     internal static void SetCellText(ReportCell cell, string value)
     {
         cell.Value = new ReportCellValue
         {
-            Kind = CellValueKind.Text,
+            Kind = value.Length > 0 ? CellValueKind.Text : CellValueKind.Blank,
             RawValue = value,
-            TextColor = cell.Value.Kind == CellValueKind.Text ? cell.Value.TextColor : default
+            TextColor = cell.Value.Kind is CellValueKind.Text or CellValueKind.Blank ? cell.Value.TextColor : default,
+            IsAssigned = true
         };
         cell.DisplayText = value;
+        cell.Style = cell.Style.WithoutRunFont();
     }
 
     //--------------------------------------------------------------------------------
@@ -235,7 +230,7 @@ public sealed class TemplateSheet
 
     public void SetCellImage(int row, int column, ReadOnlyMemory<byte> imageBytes, ReportImageFit fit = ReportImageFit.Contain)
     {
-        var merge = UnderlyingSheet.FindCell(row, column)?.Merge;
+        var merge = UnderlyingSheet.ResolveMerge(row, column);
         AddCellImage(UnderlyingSheet, row, column, merge, AddressHelper.ToAddress(row, column), imageBytes, fit);
     }
 

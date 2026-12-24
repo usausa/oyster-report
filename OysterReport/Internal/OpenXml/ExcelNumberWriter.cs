@@ -8,6 +8,8 @@ internal static class ExcelNumberWriter
     private const int GeneralLength = 11;
     private const int GeneralDecimals = 9;
     private const int GeneralSignificantDigits = 6;
+    private const int MinExponentLength = 5;
+    private const int MinGeneralPoint = -3;
 
     private const double FractionTolerance = 1E-9;
 
@@ -102,7 +104,7 @@ internal static class ExcelNumberWriter
             var isSpace = isPadding && (placeholder == '?');
             if (isSpace)
             {
-                builder.AppendLiteral(" ");
+                builder.AppendLiteral(LayoutMarks.BlankDigit);
             }
             else
             {
@@ -111,7 +113,7 @@ internal static class ExcelNumberWriter
 
             if (hasGrouping && (position > 0) && (position % 3 == 0))
             {
-                builder.AppendLiteral(isSpace ? " " : ",");
+                builder.AppendLiteral(isSpace ? LayoutMarks.BlankComma : ",");
             }
         }
 
@@ -126,7 +128,7 @@ internal static class ExcelNumberWriter
         }
         else if (placeholder == '?')
         {
-            builder.AppendLiteral(" ");
+            builder.AppendLiteral(LayoutMarks.BlankDigit);
         }
     }
 
@@ -177,36 +179,76 @@ internal static class ExcelNumberWriter
         {
             builder.AppendLiteral("-");
         }
-        WriteGeneral(ref builder, new DecimalNumber(Math.Abs(value)), ExcelNumeralType.None);
+        TryWriteGeneral(ref builder, Math.Abs(value), GeneralLength);
     }
+
+    public static bool TryWriteGeneral(ref DefaultInterpolatedStringHandler builder, double value, int maxLength) =>
+        TryWriteGeneral(ref builder, new DecimalNumber(value), Math.Min(maxLength, GeneralLength));
 
     private static void WriteGeneral(ref DefaultInterpolatedStringHandler builder, DecimalNumber number, ExcelNumeralType numeral)
     {
-        if (numeral != ExcelNumeralType.None)
+        if (numeral == ExcelNumeralType.None)
         {
-            JapaneseNumeral.WritePositional(ref builder, number.ToInt64(), numeral);
-            WriteDecimals(ref builder, number, numeral);
+            TryWriteGeneral(ref builder, number, GeneralLength);
             return;
         }
 
-        var isTiny = (number.Point < -3) && (number.Count - number.Point > GeneralDecimals);
-        if (!isTiny && (number.Point <= GeneralLength))
-        {
-            number.Round(Math.Clamp(GeneralLength - 1 - number.Point, 0, GeneralDecimals));
-        }
-
-        if (isTiny || (number.Point > GeneralLength))
-        {
-            var digits = Math.Abs(number.Point - 1) < 99 ? GeneralSignificantDigits : GeneralSignificantDigits - 1;
-            var exponent = number.Normalize(1, digits - 1);
-            WriteDigit(ref builder, number[0], numeral);
-            WriteDecimals(ref builder, number, numeral);
-            WriteExponent(ref builder, exponent, 2, "E+");
-            return;
-        }
-
-        WriteInteger(ref builder, number, Math.Max(number.Point, 1), 0, '0', false, numeral);
+        JapaneseNumeral.WritePositional(ref builder, number.ToInt64(), numeral);
         WriteDecimals(ref builder, number, numeral);
+    }
+
+    private static bool TryWriteGeneral(ref DefaultInterpolatedStringHandler builder, DecimalNumber number, int maxLength)
+    {
+        if (maxLength <= 0)
+        {
+            return false;
+        }
+
+        var decimals = Math.Clamp(maxLength - 1 - Math.Max(number.Point, 1), 0, GeneralDecimals);
+        var isTiny = number.Point switch
+        {
+            < MinGeneralPoint => number.Count - number.Point > decimals,
+            MinGeneralPoint => (decimals < -MinGeneralPoint) || ((decimals == -MinGeneralPoint) && (number[0] < '5')),
+            _ => false
+        };
+        if (!isTiny && (number.Point <= maxLength))
+        {
+            number.Round(decimals);
+        }
+
+        if (isTiny || (number.Point > maxLength))
+        {
+            if (TryWriteGeneralExponent(ref builder, number, maxLength))
+            {
+                return true;
+            }
+            if (!isTiny)
+            {
+                return false;
+            }
+
+            number = default;
+        }
+
+        WriteInteger(ref builder, number, Math.Max(number.Point, 1), 0, '0', false, ExcelNumeralType.None);
+        WriteDecimals(ref builder, number, ExcelNumeralType.None);
+        return true;
+    }
+
+    private static bool TryWriteGeneralExponent(ref DefaultInterpolatedStringHandler builder, DecimalNumber number, int maxLength)
+    {
+        var exponentLength = Math.Abs(number.Point - 1) < 99 ? MinExponentLength : MinExponentLength + 1;
+        if (maxLength < exponentLength)
+        {
+            return false;
+        }
+
+        var digits = Math.Clamp(maxLength - exponentLength, 1, GeneralSignificantDigits - (exponentLength - MinExponentLength));
+        var exponent = number.Normalize(1, digits - 1);
+        WriteDigit(ref builder, number[0], ExcelNumeralType.None);
+        WriteDecimals(ref builder, number, ExcelNumeralType.None);
+        WriteExponent(ref builder, exponent, 2, "E+");
+        return true;
     }
 
     private static void WriteDecimals(ref DefaultInterpolatedStringHandler builder, in DecimalNumber number, ExcelNumeralType numeral)
@@ -269,7 +311,8 @@ internal static class ExcelNumberWriter
                     }
                     break;
                 case ExcelFormatTokenType.Numerator or ExcelFormatTokenType.Denominator when isBlank:
-                    WriteSpaces(ref builder, token.Type == ExcelFormatTokenType.Numerator ? token.Length + 1 : token.Length);
+                    WriteSpaces(ref builder, token.Length);
+                    builder.AppendLiteral(token.Type == ExcelFormatTokenType.Numerator ? LayoutMarks.BlankSlash : string.Empty);
                     break;
                 case ExcelFormatTokenType.Numerator:
                     WriteSpaces(ref builder, token.Text.Contains('?', StringComparison.Ordinal) ? token.Length - CountDigits(numerator) : 0);
@@ -338,7 +381,7 @@ internal static class ExcelNumberWriter
     {
         for (var i = 0; i < count; i++)
         {
-            builder.AppendLiteral(" ");
+            builder.AppendLiteral(LayoutMarks.BlankDigit);
         }
     }
 

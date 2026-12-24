@@ -79,6 +79,63 @@ public sealed class EnumMapsTests
     }
 
     //--------------------------------------------------------------------------------
+    // ToUnderlineStyle
+    //--------------------------------------------------------------------------------
+
+    [Fact]
+    public void ToUnderlineStyleShouldReturnNoneWhenNull()
+    {
+        // Act
+        var result = EnumMaps.ToUnderlineStyle(null);
+
+        // Assert
+        Assert.Equal(UnderlineStyle.None, result);
+    }
+
+    [Theory]
+    [InlineData(null, nameof(UnderlineStyle.Single))]
+    [InlineData("None", nameof(UnderlineStyle.None))]
+    [InlineData("Single", nameof(UnderlineStyle.Single))]
+    [InlineData("Double", nameof(UnderlineStyle.Double))]
+    [InlineData("SingleAccounting", nameof(UnderlineStyle.SingleAccounting))]
+    [InlineData("DoubleAccounting", nameof(UnderlineStyle.DoubleAccounting))]
+    public void ToUnderlineStyleShouldMapKnownValues(string? sourceName, string expectedName)
+    {
+        // Arrange
+        var underline = new Underline();
+        if (sourceName is not null)
+        {
+            underline.Val = (UnderlineValues)typeof(UnderlineValues).GetProperty(sourceName)!.GetValue(null)!;
+        }
+
+        // Act
+        var result = EnumMaps.ToUnderlineStyle(underline);
+
+        // Assert
+        Assert.Equal(Enum.Parse<UnderlineStyle>(expectedName), result);
+    }
+
+    //--------------------------------------------------------------------------------
+    // ToTextDirection
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(null, nameof(TextDirection.Horizontal))]
+    [InlineData(0u, nameof(TextDirection.Horizontal))]
+    [InlineData(45u, nameof(TextDirection.Horizontal))]
+    [InlineData(90u, nameof(TextDirection.Up))]
+    [InlineData(180u, nameof(TextDirection.Down))]
+    [InlineData(255u, nameof(TextDirection.Stacked))]
+    public void ToTextDirectionShouldMapRotation(uint? rotation, string expectedName)
+    {
+        // Act
+        var result = EnumMaps.ToTextDirection(rotation);
+
+        // Assert
+        Assert.Equal(Enum.Parse<TextDirection>(expectedName), result);
+    }
+
+    //--------------------------------------------------------------------------------
     // ToVerticalAlignment
     //--------------------------------------------------------------------------------
 
@@ -115,16 +172,17 @@ public sealed class EnumMapsTests
     //--------------------------------------------------------------------------------
 
     [Fact]
-    public void ToPaperSizeShouldReturnA4PaperWhenNull()
+    public void ToPaperSizeShouldReturnLetterPaperWhenNull()
     {
         // Act
         var result = EnumMaps.ToPaperSize(null);
 
         // Assert
-        Assert.Equal(PaperSize.A4Paper, result);
+        Assert.Equal(PaperSize.LetterPaper, result);
     }
 
     [Theory]
+    [InlineData(0u, PaperSize.Default)]
     [InlineData(1u, PaperSize.LetterPaper)]
     [InlineData(8u, PaperSize.A3Paper)]
     [InlineData(9u, PaperSize.A4Paper)]
@@ -139,13 +197,13 @@ public sealed class EnumMapsTests
     }
 
     [Fact]
-    public void ToPaperSizeShouldReturnDefaultForUnknownCode()
+    public void ToPaperSizeShouldKeepUnknownCode()
     {
         // Act
         var result = EnumMaps.ToPaperSize(9999u);
 
         // Assert
-        Assert.Equal(PaperSize.Default, result);
+        Assert.Equal(9999, (int)result);
     }
 
     //--------------------------------------------------------------------------------

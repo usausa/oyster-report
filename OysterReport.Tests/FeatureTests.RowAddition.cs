@@ -273,4 +273,36 @@ public sealed partial class FeatureTests
         Assert.Contains("Kept2", text, StringComparison.Ordinal);
         Assert.DoesNotContain("Deleted", text, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData(1, 3, 0, "1,2,3,1,2,3,4")]
+    [InlineData(2, 3, 1, "1,2,3,2,3,4")]
+    [InlineData(1, 3, 1, "1,1,2,3,2,3,4")]
+    [InlineData(1, 3, 2, "1,2,1,2,3,3,4")]
+    [InlineData(1, 3, 3, "1,2,3,1,2,3,4")]
+    [InlineData(1, 2, 4, "1,2,3,4,1,2")]
+    public void RowAdditionShouldCopyRowsAsTheyWereBeforeInsertion(int startRow, int endRow, int afterRow, string expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            for (var row = 1; row <= 4; row++)
+            {
+                sheet.Cell(row, 1).Value = row;
+                sheet.Row(row).Height = row * 10d;
+            }
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = workbook.Sheets[0];
+
+        // Act
+        sheet.GetRows(startRow, endRow).InsertCopyAfter(sheet.GetRows(afterRow, afterRow));
+
+        // Assert
+        var cells = sheet.UnderlyingSheet.Cells;
+        Assert.Equal(expected, String.Join(',', cells.Select(static x => x.DisplayText)));
+        Assert.Equal(expected, String.Join(',', cells.Select(static x => x.Value.RawValue)));
+        Assert.Equal(expected, String.Join(',', cells.Select(x => Math.Round(sheet.UnderlyingSheet.GetPrintedRowHeightPoint(x.Row) / 10d))));
+    }
 }

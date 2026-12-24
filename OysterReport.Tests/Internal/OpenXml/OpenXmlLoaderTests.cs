@@ -56,10 +56,10 @@ public sealed class OpenXmlLoaderTests
 
         // Act
         using var template = new TemplateWorkbook(stream);
-        var printArea = template.ReportWorkbook.Sheets[0].PrintArea;
+        var printAreas = template.ReportWorkbook.Sheets[0].PrintAreas;
 
         // Assert
-        Assert.NotNull(printArea);
+        var printArea = Assert.Single(printAreas);
         Assert.Equal(1, printArea.Range.StartRow);
         Assert.Equal(1, printArea.Range.StartColumn);
         Assert.Equal(5, printArea.Range.EndRow);
@@ -79,10 +79,10 @@ public sealed class OpenXmlLoaderTests
 
         // Act
         using var template = new TemplateWorkbook(stream);
-        var printArea = template.ReportWorkbook.Sheets[0].PrintArea;
+        var printAreas = template.ReportWorkbook.Sheets[0].PrintAreas;
 
         // Assert
-        Assert.NotNull(printArea);
+        var printArea = Assert.Single(printAreas);
         Assert.Equal(3, printArea.Range.StartRow);
         Assert.Equal(2, printArea.Range.StartColumn);
         Assert.Equal(3, printArea.Range.EndRow);
@@ -90,7 +90,7 @@ public sealed class OpenXmlLoaderTests
     }
 
     [Fact]
-    public void LoadShouldLeavePrintAreaNullWhenNotDefined()
+    public void LoadShouldLeavePrintAreasEmptyWhenNotDefined()
     {
         // Arrange
         using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
@@ -103,7 +103,7 @@ public sealed class OpenXmlLoaderTests
         using var template = new TemplateWorkbook(stream);
 
         // Assert
-        Assert.Null(template.ReportWorkbook.Sheets[0].PrintArea);
+        Assert.Empty(template.ReportWorkbook.Sheets[0].PrintAreas);
     }
 
     [Fact]
@@ -125,9 +125,8 @@ public sealed class OpenXmlLoaderTests
         var sheets = template.ReportWorkbook.Sheets;
 
         // Assert
-        Assert.Null(sheets[0].PrintArea);
-        var printArea = sheets[1].PrintArea;
-        Assert.NotNull(printArea);
+        Assert.Empty(sheets[0].PrintAreas);
+        var printArea = Assert.Single(sheets[1].PrintAreas);
         Assert.Equal(2, printArea.Range.EndRow);
         Assert.Equal(2, printArea.Range.EndColumn);
     }
@@ -159,8 +158,8 @@ public sealed class OpenXmlLoaderTests
             // Assert
             Assert.Equal(fromStream.ReportWorkbook.Sheets.Count, fromPath.ReportWorkbook.Sheets.Count);
             Assert.Equal(
-                fromStream.ReportWorkbook.Sheets[0].PrintArea?.Range,
-                fromPath.ReportWorkbook.Sheets[0].PrintArea?.Range);
+                fromStream.ReportWorkbook.Sheets[0].PrintAreas,
+                fromPath.ReportWorkbook.Sheets[0].PrintAreas);
         }
         finally
         {

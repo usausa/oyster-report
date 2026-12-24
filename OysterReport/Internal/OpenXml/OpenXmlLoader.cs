@@ -9,6 +9,8 @@ using DocumentFormat.OpenXml.Packaging;
 
 internal static class OpenXmlLoader
 {
+    private const double DefaultMaxDigitWidth = 7d;
+
     public static ReportWorkbook Load(Stream stream, ReportRenderOption? renderOption = null)
     {
         var effectiveOptions = renderOption ?? new ReportRenderOption();
@@ -62,9 +64,8 @@ internal static class OpenXmlLoader
     {
         var workbookPart = doc.WorkbookPart ?? throw new InvalidOperationException("Workbook part missing.");
         var styles = StyleCatalog.Load(workbookPart, renderOption.Culture ?? CultureInfo.CurrentCulture);
-        var sharedStrings = SharedStringCatalog.Load(workbookPart.SharedStringTablePart);
+        var sharedStrings = SharedStringCatalog.Load(workbookPart.SharedStringTablePart, styles);
         var measurementProfile = CreateMeasurementProfile(styles, renderOption);
-        var printAreas = ReadPrintAreas(workbookPart);
 
         var metadata = new ReportMetadata
         {
@@ -86,10 +87,12 @@ internal static class OpenXmlLoader
             return workbook;
         }
 
-        var sheetIndex = 0;
+        var definedNames = DefinedNameCatalog.Load(workbookPart.Workbook);
+        var sheetIndex = -1;
         var imageBytesByPart = new Dictionary<Uri, byte[]>();
         foreach (var sheetRef in workbookPart.Workbook.Sheets.Elements<DocumentFormat.OpenXml.Spreadsheet.Sheet>())
         {
+            sheetIndex++;
             if (sheetRef.Id?.Value is not { } relId)
             {
                 continue;
@@ -100,107 +103,43 @@ internal static class OpenXmlLoader
                 continue;
             }
 
-            var name = sheetRef.Name?.Value ?? string.Empty;
-            printAreas.TryGetValue(sheetIndex, out var printArea);
-
+            var name = OpenXmlText.Decode(sheetRef.Name?.Value ?? string.Empty);
             var tables = BuildTables(wsPart, styles.ColorResolver);
-            var reportSheet = loader.Load(wsPart, name, printArea, tables);
+            var reportSheet = loader.Load(wsPart, name, definedNames.ResolvePrintNames(sheetIndex), tables);
+            reportSheet.TemplateIndex = sheetIndex;
+            reportSheet.IsHidden = (sheetRef.State?.Value is { } state) && (state != DocumentFormat.OpenXml.Spreadsheet.SheetStateValues.Visible);
 
-            foreach (var img in DrawingLoader.Load(wsPart, imageBytesByPart))
-            {
-                reportSheet.AddImage(img);
-            }
-
+            DrawingLoader.Load(wsPart, reportSheet, measurementProfile, imageBytesByPart);
             workbook.AddSheet(reportSheet);
-            sheetIndex++;
         }
 
         return workbook;
     }
 
-    private static Dictionary<int, ReportPrintArea> ReadPrintAreas(WorkbookPart workbookPart)
-    {
-        var result = new Dictionary<int, ReportPrintArea>();
-        var definedNames = workbookPart.Workbook?.DefinedNames;
-        if (definedNames is null)
-        {
-            return result;
-        }
-
-        foreach (var dn in definedNames.Elements<DocumentFormat.OpenXml.Spreadsheet.DefinedName>())
-        {
-            if ((dn.Name?.Value != "_xlnm.Print_Area") || (dn.LocalSheetId?.Value is not { } sheetId))
-            {
-                continue;
-            }
-
-            var text = dn.Text.Trim();
-            if (String.IsNullOrEmpty(text))
-            {
-                continue;
-            }
-
-#if NET11_0_OR_GREATER
-            var bang = text.LastIndexOf('!', StringComparison.Ordinal);
-#else
-            var bang = text.LastIndexOf('!');
-#endif
-            var refPart = bang >= 0 ? text[(bang + 1)..] : text;
-            refPart = refPart.Replace("$", string.Empty, StringComparison.Ordinal);
-            var range = ParsePrintAreaRange(refPart);
-            if (range is not null)
-            {
-                result[(int)sheetId] = new ReportPrintArea { Range = range.Value };
-            }
-        }
-
-        return result;
-    }
-
-    private static ReportRange? ParsePrintAreaRange(string reference)
-    {
-        var colonIdx = reference.IndexOf(':', StringComparison.Ordinal);
-        if (colonIdx < 0)
-        {
-            AddressHelper.ParseAddress(reference, out var row, out var col);
-            return new ReportRange { StartRow = row, StartColumn = col, EndRow = row, EndColumn = col };
-        }
-
-        AddressHelper.ParseAddress(reference[..colonIdx], out var r1, out var c1);
-        AddressHelper.ParseAddress(reference[(colonIdx + 1)..], out var r2, out var c2);
-        return new ReportRange
-        {
-            StartRow = Math.Min(r1, r2),
-            StartColumn = Math.Min(c1, c2),
-            EndRow = Math.Max(r1, r2),
-            EndColumn = Math.Max(c1, c2)
-        };
-    }
-
     private static ReportMeasurementProfile CreateMeasurementProfile(StyleCatalog styles, ReportRenderOption renderOption)
     {
-        var maxDigitWidth = ResolveMaxDigitWidth(styles.DefaultFontName, styles.DefaultFontSize, renderOption);
+        if (FontMetricsHelper.Measure(styles.DefaultFontName, styles.DefaultFontSize, renderOption) is { MaxDigitWidth: > 0 } metrics)
+        {
+            return new ReportMeasurementProfile
+            {
+                MaxDigitWidth = metrics.MaxDigitWidth,
+                PrintMaxDigitWidth = metrics.PrintMaxDigitWidth,
+                RowHeight = metrics.RowHeight,
+                PrintRowHeight = metrics.PrintRowHeight,
+                Low = metrics.Low,
+                LowRatio = metrics.LowRatio,
+                PrintSpaceWidth = metrics.PrintSpaceWidth,
+                ColumnWidthAdjustment = renderOption.ColumnWidthAdjustment
+            };
+        }
+
+        var maxDigitWidth = renderOption.FallbackMaxDigitWidth > 0d ? renderOption.FallbackMaxDigitWidth : DefaultMaxDigitWidth;
         return new ReportMeasurementProfile
         {
             MaxDigitWidth = maxDigitWidth,
+            PrintMaxDigitWidth = maxDigitWidth * PrintUnits.DotsPerPixel,
             ColumnWidthAdjustment = renderOption.ColumnWidthAdjustment
         };
-    }
-
-    private static double ResolveMaxDigitWidth(string? fontName, double fontSize, ReportRenderOption renderOption)
-    {
-        if (String.IsNullOrWhiteSpace(fontName) || (fontSize <= 0d))
-        {
-            return renderOption.FallbackMaxDigitWidth;
-        }
-
-        var directMeasured = FontMetricsHelper.MeasureMaxDigitWidth(fontName, fontSize, FontLocator.Create(renderOption));
-        if (directMeasured is > 0d)
-        {
-            return Math.Max(renderOption.FallbackMaxDigitWidth, directMeasured.Value);
-        }
-
-        return renderOption.FallbackMaxDigitWidth;
     }
 
     private static List<ReportTable> BuildTables(WorksheetPart wsPart, ColorResolver colorResolver)

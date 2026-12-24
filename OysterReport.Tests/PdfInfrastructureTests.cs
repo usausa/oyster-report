@@ -54,6 +54,114 @@ public sealed class PdfInfrastructureTests
         Assert.Throws<InvalidDataException>(() => TrueTypeFont.Load(ttc, 1));
     }
 
+    [Theory]
+    [InlineData('。', true)]
+    [InlineData('ー', true)]
+    [InlineData('「', true)]
+    [InlineData('ぁ', true)]
+    [InlineData('あ', false)]
+    [InlineData('→', true)]
+    [InlineData('A', false)]
+    [InlineData('：', false)]
+    public void TrueTypeFontShouldSelectVerticalForm(char value, bool expected)
+    {
+        // Arrange
+        var font = TrueTypeFont.Load(IpaExGothic.Value);
+
+        // Act
+        var result = font.GetVerticalGlyphId(value);
+
+        // Assert
+        Assert.NotEqual(0, result);
+        Assert.Equal(expected, result != font.GetGlyphId(value));
+    }
+
+    [Theory]
+    [InlineData("vert", new[] { 1, 0, 1, 8, 1, 6, 10, 1, 3, 36, 400, 401 }, "36 410 411")]
+    [InlineData("vert", new[] { 1, 0, 1, 8, 2, 10, 2, 500, 600, 2, 1, 400, 401, 0 }, "36 500 600")]
+    [InlineData("vert", new[] { 7, 0, 1, 8, 1, 1, 0, 8, 1, 6, 10, 1, 1, 401 }, "36 400 411")]
+    [InlineData("vert", new[] { 1, 0, 2, 10, 22, 1, 6, 10, 1, 1, 400, 1, 6, 20, 1, 2, 400, 401 }, "36 410 421")]
+    [InlineData("vert", new[] { 1, 0, 2, 10, 60000, 1, 6, 10, 1, 1, 400 }, "36 400 401")]
+    [InlineData("vert", new[] { 1, 0, 1, 8, 1, 6, 12000, 1, 1, 400 }, "36 400 401")]
+    [InlineData("aalt", new[] { 1, 0, 1, 8, 1, 6, 10, 1, 1, 400 }, "36 400 401")]
+    public void TrueTypeFontShouldReadVerticalSubstitution(string feature, int[] lookup, string expected)
+    {
+        // Arrange: the feature has one lookup, and the glyphs of the letters are 36, 400, and 401
+        var data = IpaExGothic.Value.ToArray();
+        int[] table = [1, 0, 0, 10, 24, 1, (feature[0] << 8) | feature[1], (feature[2] << 8) | feature[3], 8, 0, 1, 0, 1, 4, .. lookup];
+        for (var i = 0; i < table.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(TestHelper.FindFontTable(data, "GSUB")[(i * 2)..], (ushort)table[i]);
+        }
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', "A、。".Select(x => font.GetVerticalGlyphId(x))));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldIgnoreBrokenVerticalForm()
+    {
+        // Arrange
+        var data = IpaExGothic.Value.ToArray();
+        TestHelper.FindFontTable(data, "GSUB").Clear();
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal(font.GetGlyphId('。'), font.GetVerticalGlyphId('。'));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldReadAdvanceHeight()
+    {
+        // Arrange: glyphs after the second one share its height
+        var data = IpaExGothic.Value.ToArray();
+        BinaryPrimitives.WriteUInt16BigEndian(TestHelper.FindFontTable(data, "vhea")[34..], 2);
+        BinaryPrimitives.WriteUInt16BigEndian(TestHelper.FindFontTable(data, "vmtx"), 1000);
+        BinaryPrimitives.WriteUInt16BigEndian(TestHelper.FindFontTable(data, "vmtx")[4..], 1500);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal((1000, 1500, 1500), (font.GetAdvanceHeight(0), font.GetAdvanceHeight(1), font.GetAdvanceHeight(100)));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldUseEmAsDefaultAdvanceHeight()
+    {
+        // Arrange
+        var data = IpaExGothic.Value.ToArray();
+        TestHelper.FindFontTable(data, "vhea").Clear();
+        TestHelper.FindFontTable(data, "vmtx").Clear();
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal(2048, font.GetAdvanceHeight(100));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldReadGlyphBounds()
+    {
+        // Arrange
+        var font = TrueTypeFont.Load(IpaExGothic.Value);
+
+        // Act
+        var hasOutline = font.TryGetGlyphBounds(font.GetGlyphId('あ'), out var bounds);
+        var hasSpaceOutline = font.TryGetGlyphBounds(font.GetGlyphId(' '), out _);
+
+        // Assert
+        Assert.True(hasOutline);
+        Assert.Equal(new TextBox(213d, -1616d, 1825d, 68d), bounds);
+        Assert.False(hasSpaceOutline);
+    }
+
     [Fact]
     public void TrueTypeSubsetShouldKeepOnlyUsedGlyphs()
     {
@@ -164,7 +272,7 @@ public sealed class PdfInfrastructureTests
     {
         // Act
         var pdf = WritePdf(compress: true, font: File.ReadAllBytes(AssetPath(fileName)), draw: static (page, font) =>
-            page.ShowText(font, 12, PdfColor.Black, 20, 60, "AB日本", 0));
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 20, 60, "AB日本"));
         TestHelper.SavePdf($"{nameof(PdfDocumentWriterShouldEmbedCompactFontSubset)}-{Path.GetFileNameWithoutExtension(fileName)}", pdf);
 
         // Assert
@@ -182,7 +290,7 @@ public sealed class PdfInfrastructureTests
     {
         // Act
         var pdf = WritePdf(compress: true, draw: static (page, font) =>
-            page.ShowText(font, 12, PdfColor.Black, 40, 60, "日本語 目次", 0));
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 40, 60, "日本語 目次"));
 
         // Assert
         using var document = PdfDocument.Open(pdf);
@@ -198,10 +306,46 @@ public sealed class PdfInfrastructureTests
     {
         // Act
         var pdf = WritePdf(compress: false, draw: static (page, font) =>
-            page.ShowText(font, 12, PdfColor.Black, 40, 60, "ABC", 0));
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 40, 60, "ABC"));
 
         // Assert
         Assert.Contains("BT /F1 12 Tf", Encoding.Latin1.GetString(pdf), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldWriteSpacingAndMatrixOfText()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            foreach (var direction in new[] { TextDirection.Horizontal, TextDirection.Up, TextDirection.Down })
+            {
+                page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0.25) { Direction = direction, CharacterSpacing = 0.5, WidthScale = 1.5 }, 20, 60, "ABC");
+            }
+        });
+
+        // Assert
+        var content = Encoding.Latin1.GetString(pdf);
+        Assert.Contains("Tf 0.5 Tc 1.5 0 0.25 1 20 40 Tm", content, StringComparison.Ordinal);
+        Assert.Contains("Tf 0.5 Tc 0 1.5 -1 0.25 20 40 Tm", content, StringComparison.Ordinal);
+        Assert.Contains("Tf 0.5 Tc 0 -1.5 1 -0.25 20 40 Tm", content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldUseVerticalGlyphForStackedText()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 20, 60, "、");
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0) { Direction = TextDirection.Stacked }, 40, 60, "、");
+        });
+
+        // Assert: both glyphs are in the same font
+        var content = Encoding.Latin1.GetString(pdf);
+        Assert.Contains("<0001> Tj", content, StringComparison.Ordinal);
+        Assert.Contains("<0002> Tj", content, StringComparison.Ordinal);
+        Assert.Equal("、、", TestHelper.GetPageText(pdf, 1));
     }
 
     [Fact]
@@ -374,13 +518,12 @@ public sealed class PdfInfrastructureTests
 
     private static string AssetPath(string fileName) => Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
 
-    private static byte[] WritePdf(bool compress, Action<PdfPageCanvas, PdfEmbeddedFont> draw, byte[]? font = null)
+    private static byte[] WritePdf(bool compress, Action<PdfPageCanvas, TrueTypeFont> draw, byte[]? font = null)
     {
         using var output = new MemoryStream();
         var writer = new PdfDocumentWriter(output, compress);
-        var embedded = writer.AddFont(TrueTypeFont.Load(font ?? IpaExGothic.Value));
         var page = writer.BeginPage(200, 100);
-        draw(page, embedded);
+        draw(page, TrueTypeFont.Load(font ?? IpaExGothic.Value));
         writer.EndPage(page);
         writer.Close();
         return output.ToArray();

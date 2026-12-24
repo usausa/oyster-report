@@ -61,4 +61,34 @@ public sealed partial class FeatureTests
         // Assert
         Assert.Equal("PlainInline", sheet.GetCellText(1, 1));
     }
+
+    [Fact]
+    public void InlineStringShouldDecodeEscapedCharacters()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            workbook =>
+            {
+                var sheet = workbook.AddWorksheet("Report");
+                sheet.Cell("A1").Value = "placeholder";
+                sheet.Cell("A2").Value = "placeholder";
+            },
+            document =>
+            {
+                var cells = document.WorkbookPart!.WorksheetParts.First().Worksheet!.Descendants<Cell>().ToList();
+                cells[0].DataType = CellValues.InlineString;
+                cells[0].CellValue = null;
+                cells[0].InlineString = [with(new Run(new Text("A_x000D_")), new Run(new Text("B_x005F_x0041_")))];
+                cells[1].DataType = CellValues.String;
+                cells[1].CellValue = new CellValue("C_x000D_\nD");
+            });
+
+        // Act
+        using var workbook = new TemplateWorkbook(stream);
+
+        // Assert
+        var sheet = workbook.GetSheet("Report");
+        Assert.Equal("AB_x0041_", sheet.GetCellText(1, 1));
+        Assert.Equal("C\nD", sheet.GetCellText(2, 1));
+    }
 }

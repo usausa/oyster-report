@@ -11,19 +11,24 @@ internal sealed class WorksheetLoader
 {
     private const double PointsPerInch = 72d;
 
+    private const uint DefaultBaseColumnWidth = 8;
+
+    private const uint MaxFitToPages = 32767;
+
     // Difference in days between the 1900 and 1904 Excel date systems
     private const double Date1904SerialOffset = 1462d;
 
     private static readonly ReportCellValue BlankCellValue = new() { Kind = CellValueKind.Blank, RawValue = string.Empty };
 
     private readonly StyleCatalog styles;
-    private readonly string[] sharedStrings;
+    private readonly SharedString[] sharedStrings;
     private readonly ReportMeasurementProfile measurementProfile;
     private readonly bool date1904;
 
     private readonly Dictionary<int, ReportCellStyle> styleCache = [];
+    private readonly Dictionary<(int StyleIndex, ReportFont Font), ReportCellStyle> runStyleCache = [];
 
-    public WorksheetLoader(StyleCatalog styles, string[] sharedStrings, ReportMeasurementProfile measurementProfile, bool date1904)
+    public WorksheetLoader(StyleCatalog styles, SharedString[] sharedStrings, ReportMeasurementProfile measurementProfile, bool date1904)
     {
         this.styles = styles;
         this.sharedStrings = sharedStrings;
@@ -31,7 +36,7 @@ internal sealed class WorksheetLoader
         this.date1904 = date1904;
     }
 
-    public ReportSheet Load(WorksheetPart part, string name, ReportPrintArea? printArea, IEnumerable<ReportTable> tables)
+    public ReportSheet Load(WorksheetPart part, string name, PrintNames printNames, IEnumerable<ReportTable> tables)
     {
         var sheet = new ReportSheet { Name = name };
         var rawCells = new List<RawCell>();
@@ -43,7 +48,11 @@ internal sealed class WorksheetLoader
         ReportPageSetup pageSetup = new();
         ReportHeaderFooter headerFooter = new();
         var showGridLines = true;
-        var defaultRowHeight = 15d;
+        var defaultColumnWidth = default(double?);
+        var baseColumnWidth = DefaultBaseColumnWidth;
+        var defaultRowHeight = measurementProfile.RowHeight;
+        var hidesUndefinedRows = false;
+        var rowIndex = 0;
 
         using var reader = OpenXmlReader.Create(part);
 
@@ -55,24 +64,28 @@ internal sealed class WorksheetLoader
             }
 
             var t = reader.ElementType;
-            if (t == typeof(SheetFormatProperties))
+            if (t == typeof(SheetProperties))
+            {
+                var properties = (SheetProperties)reader.LoadCurrentElement()!;
+                pageSetup = pageSetup with { FitToPage = properties.PageSetupProperties?.FitToPage?.Value ?? false };
+            }
+            else if (t == typeof(SheetFormatProperties))
             {
                 var fmt = (SheetFormatProperties)reader.LoadCurrentElement()!;
-                if (fmt.DefaultRowHeight is not null)
-                {
-                    defaultRowHeight = fmt.DefaultRowHeight.Value;
-                }
+                defaultColumnWidth = fmt.DefaultColumnWidth?.Value;
+                baseColumnWidth = fmt.BaseColumnWidth?.Value ?? DefaultBaseColumnWidth;
+                defaultRowHeight = fmt.DefaultRowHeight?.Value ?? defaultRowHeight;
+                hidesUndefinedRows = fmt.ZeroHeight?.Value ?? false;
             }
             else if (t == typeof(Columns))
             {
                 var cols = (Columns)reader.LoadCurrentElement()!;
                 foreach (var col in cols.Elements<Column>())
                 {
-                    var effectiveWidth = col.Width?.Value is { } w ? w - ColumnWidthOffset : 0d;
                     columnInfos.Add(new ColumnInfo(
                         (int)(col.Min?.Value ?? 1u),
                         (int)(col.Max?.Value ?? 1u),
-                        effectiveWidth,
+                        col.Width?.Value ?? 0d,
                         col.Hidden?.Value ?? false,
                         col.OutlineLevel?.Value ?? 0,
                         col.CustomWidth?.Value ?? false,
@@ -82,7 +95,8 @@ internal sealed class WorksheetLoader
             else if (t == typeof(Row))
             {
                 var row = (Row)reader.LoadCurrentElement()!;
-                ProcessRow(row, rawCells, rowInfos, defaultRowHeight, columnInfos);
+                rowIndex = (int?)row.RowIndex?.Value ?? (rowIndex + 1);
+                ProcessRow(row, rowIndex, rawCells, rowInfos, defaultRowHeight, columnInfos);
             }
             else if (t == typeof(MergeCells))
             {
@@ -98,15 +112,14 @@ internal sealed class WorksheetLoader
             else if (t == typeof(PageSetup))
             {
                 var ps = (PageSetup)reader.LoadCurrentElement()!;
-                var wide = ps.FitToWidth?.Value ?? 0u;
-                var tall = ps.FitToHeight?.Value ?? 0u;
                 pageSetup = pageSetup with
                 {
                     PaperSize = EnumMaps.ToPaperSize(ps.PaperSize?.Value),
                     Orientation = EnumMaps.ToPageOrientation(ps.Orientation?.Value),
-                    ScalePercent = (int)(ps.Scale?.Value ?? 100u),
-                    FitToPagesWide = wide == 0u ? null : (int)wide,
-                    FitToPagesTall = tall == 0u ? null : (int)tall,
+                    ScalePercent = (int)(ps.Scale?.Value is > 0u and var scale ? scale : 100u),
+                    FitToPagesWide = ToFitToPages(ps.FitToWidth?.Value),
+                    FitToPagesTall = ToFitToPages(ps.FitToHeight?.Value),
+                    PrintsOverThenDown = ps.PageOrder?.Value == PageOrderValues.OverThenDown,
                     FirstPageNumber = (ps.UseFirstPageNumber?.Value ?? false) ? (int)(ps.FirstPageNumber?.Value ?? 1u) : null
                 };
             }
@@ -117,10 +130,10 @@ internal sealed class WorksheetLoader
                 {
                     Margins = new ReportThickness
                     {
-                        Left = InchToPoint(pm.Left?.Value ?? 0d),
-                        Top = InchToPoint(pm.Top?.Value ?? 0d),
-                        Right = InchToPoint(pm.Right?.Value ?? 0d),
-                        Bottom = InchToPoint(pm.Bottom?.Value ?? 0d)
+                        Left = PrintUnits.ToMarginPoint(pm.Left?.Value ?? 0d),
+                        Top = PrintUnits.ToMarginPoint(pm.Top?.Value ?? 0d),
+                        Right = PrintUnits.ToMarginPoint(pm.Right?.Value ?? 0d),
+                        Bottom = PrintUnits.ToMarginPoint(pm.Bottom?.Value ?? 0d)
                     },
                     HeaderMarginPoint = InchToPoint(pm.Header?.Value ?? 0d),
                     FooterMarginPoint = InchToPoint(pm.Footer?.Value ?? 0d)
@@ -144,12 +157,12 @@ internal sealed class WorksheetLoader
                     DifferentFirst = hf.DifferentFirst?.Value ?? false,
                     DifferentOddEven = hf.DifferentOddEven?.Value ?? false,
                     ScaleWithDocument = hf.ScaleWithDoc?.Value ?? true,
-                    OddHeader = hf.OddHeader?.Text,
-                    OddFooter = hf.OddFooter?.Text,
-                    EvenHeader = hf.EvenHeader?.Text,
-                    EvenFooter = hf.EvenFooter?.Text,
-                    FirstHeader = hf.FirstHeader?.Text,
-                    FirstFooter = hf.FirstFooter?.Text
+                    OddHeader = DecodeHeaderFooter(hf.OddHeader),
+                    OddFooter = DecodeHeaderFooter(hf.OddFooter),
+                    EvenHeader = DecodeHeaderFooter(hf.EvenHeader),
+                    EvenFooter = DecodeHeaderFooter(hf.EvenFooter),
+                    FirstHeader = DecodeHeaderFooter(hf.FirstHeader),
+                    FirstFooter = DecodeHeaderFooter(hf.FirstFooter)
                 };
             }
             else if (t == typeof(SheetView))
@@ -159,86 +172,107 @@ internal sealed class WorksheetLoader
             }
             else if (t == typeof(RowBreaks))
             {
-                var rb = (RowBreaks)reader.LoadCurrentElement()!;
-                foreach (var br in rb.Elements<Break>())
-                {
-                    if (br.Id?.Value is { } idx)
-                    {
-                        rowBreaks.Add((int)idx);
-                    }
-                }
+                rowBreaks.AddRange(ReadManualBreaks((RowBreaks)reader.LoadCurrentElement()!));
             }
             else if (t == typeof(ColumnBreaks))
             {
-                var cb = (ColumnBreaks)reader.LoadCurrentElement()!;
-                foreach (var br in cb.Elements<Break>())
-                {
-                    if (br.Id?.Value is { } idx)
-                    {
-                        colBreaks.Add((int)idx);
-                    }
-                }
+                colBreaks.AddRange(ReadManualBreaks((ColumnBreaks)reader.LoadCurrentElement()!));
             }
         }
 
         sheet.PageSetup = pageSetup;
         sheet.HeaderFooter = headerFooter;
-        sheet.PrintArea = printArea;
+        sheet.TitleRows = printNames.TitleRows;
+        sheet.TitleColumns = printNames.TitleColumns;
+        sheet.UnsupportedSettings = printNames.UnsupportedSettings;
         sheet.ShowGridLines = showGridLines;
+        sheet.ColumnBands = columnInfos.ConvertAll(CreateColumnBand);
+        sheet.DefaultCellStyle = GetOrBuildStyle(0);
+        sheet.DefaultColumnWidthPoint = defaultColumnWidth is { } columnWidth
+            ? PrintUnits.ToColumnWidthPoint(columnWidth, measurementProfile)
+            : PrintUnits.ToDefaultColumnWidthPoint(baseColumnWidth, measurementProfile);
+        sheet.DefaultRowHeightPoint = PrintUnits.ToRowHeightPoint(defaultRowHeight, measurementProfile);
+        sheet.HidesUndefinedRows = hidesUndefinedRows;
+
+        foreach (var printArea in printNames.Areas)
+        {
+            sheet.AddPrintArea(printArea);
+        }
 
         foreach (var table in tables)
         {
             sheet.AddTable(table);
         }
 
-        AssembleSheet(sheet, rawCells, rowInfos, columnInfos, merges, rowBreaks, colBreaks, defaultRowHeight);
+        AssembleSheet(sheet, rawCells, rowInfos, columnInfos, merges, rowBreaks, colBreaks);
 
         return sheet;
     }
 
+    private static int? ToFitToPages(uint? pages) =>
+        pages == 0u ? null : (int)Math.Min(pages ?? 1u, MaxFitToPages);
+
+    private static string? DecodeHeaderFooter(OpenXmlLeafTextElement? element) =>
+        element is null ? null : OpenXmlText.Decode(element.Text).Replace('\r', '\n');
+
+    private static IEnumerable<int> ReadManualBreaks(OpenXmlElement breaks) =>
+        breaks.Elements<Break>().Where(static x => (x.ManualPageBreak?.Value ?? false) && (x.Id is not null)).Select(static x => (int)x.Id!.Value);
+
+    private ReportColumnBand CreateColumnBand(ColumnInfo info) =>
+        new()
+        {
+            StartColumn = info.Min,
+            EndColumn = info.Max,
+            WidthPoint = PrintUnits.ToColumnWidthPoint(info.Width, measurementProfile),
+            IsHidden = info.Hidden,
+            OutlineLevel = info.OutlineLevel,
+            OriginalExcelWidth = info.Width,
+            Style = GetOrBuildStyle(info.StyleIndex)
+        };
+
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     private void ProcessRow(
         Row row,
+        int rowIndex,
         List<RawCell> rawCells,
         Dictionary<int, RowInfo> rowInfos,
         double defaultRowHeight,
         List<ColumnInfo> columnInfos)
     {
-        if (row.RowIndex?.Value is not { } rowIndex)
-        {
-            return;
-        }
-
         var height = row.Height?.Value ?? defaultRowHeight;
-        rowInfos[(int)rowIndex] = new RowInfo(
-            (int)rowIndex,
+        rowInfos[rowIndex] = new RowInfo(
+            rowIndex,
             height,
             row.Hidden?.Value ?? false,
-            row.OutlineLevel?.Value ?? 0);
+            row.OutlineLevel?.Value ?? 0,
+            (row.CustomFormat?.Value ?? false) ? (int)(row.StyleIndex?.Value ?? 0u) : null);
 
+        var cellRow = rowIndex;
+        var cellColumn = 0;
         foreach (var c in row.Elements<Cell>())
         {
-            var raw = ParseCell(c, columnInfos);
-            if (raw is not null)
+            if (c.CellReference?.Value is { } address)
             {
-                rawCells.Add(raw);
+                AddressHelper.ParseAddress(address, out cellRow, out cellColumn);
             }
+            else
+            {
+                cellColumn++;
+            }
+
+            rawCells.Add(ParseCell(c, cellRow, cellColumn, columnInfos));
         }
     }
 
-    private RawCell? ParseCell(Cell cell, List<ColumnInfo> columnInfos)
+    private RawCell ParseCell(Cell cell, int row, int col, List<ColumnInfo> columnInfos)
     {
-        if (cell.CellReference?.Value is not { } addr)
-        {
-            return null;
-        }
-
-        AddressHelper.ParseAddress(addr, out var row, out var col);
         var styleIndex = cell.StyleIndex?.Value is { } s ? (int)s : ResolveColumnStyleIndex(columnInfos, col);
         var type = cell.DataType?.Value;
         string? rawValue = null;
         object? typedValue = null;
         ExcelFormattedText? formatted = null;
+        ReportFont? runFont = null;
+        var isRichText = false;
         var kind = CellValueKind.Blank;
 
         if (type == CellValues.SharedString)
@@ -246,20 +280,27 @@ internal sealed class WorksheetLoader
             if ((cell.CellValue?.Text is { } idxText) && Int32.TryParse(idxText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx) &&
                 (idx >= 0) && (idx < sharedStrings.Length))
             {
-                rawValue = sharedStrings[idx];
+                (rawValue, runFont, isRichText) = sharedStrings[idx];
                 typedValue = rawValue;
                 kind = CellValueKind.Text;
             }
         }
         else if (type == CellValues.InlineString)
         {
-            rawValue = cell.InlineString is { } inlineString ? OpenXmlText.Extract(inlineString) : string.Empty;
+            rawValue = string.Empty;
+            if (cell.InlineString is { } inlineString)
+            {
+                rawValue = OpenXmlText.Extract(inlineString);
+                runFont = styles.ResolveRunFont(inlineString);
+                isRichText = StyleCatalog.HasRunFormat(inlineString);
+            }
+
             typedValue = rawValue;
             kind = CellValueKind.Text;
         }
         else if (type == CellValues.String)
         {
-            rawValue = cell.CellValue?.Text ?? string.Empty;
+            rawValue = OpenXmlText.DecodeCellText(cell.CellValue?.Text ?? string.Empty);
             typedValue = rawValue;
             kind = CellValueKind.Text;
         }
@@ -307,7 +348,7 @@ internal sealed class WorksheetLoader
 
         if ((rawValue is null) && (cell.CellValue is null))
         {
-            return new RawCell(row, col, styleIndex, BlankCellValue, string.Empty);
+            return new RawCell(row, col, styleIndex, null, BlankCellValue, string.Empty);
         }
 
         var text = formatted ?? kind switch
@@ -317,8 +358,8 @@ internal sealed class WorksheetLoader
         };
         var value = kind == CellValueKind.Blank
             ? BlankCellValue
-            : new ReportCellValue { Kind = kind, RawValue = typedValue, TextColor = text.Color };
-        return new RawCell(row, col, styleIndex, value, text.Text);
+            : new ReportCellValue { Kind = kind, RawValue = typedValue, TextColor = text.Color, LayoutText = text.LayoutText, IsRichText = isRichText };
+        return new RawCell(row, col, styleIndex, runFont, value, text.Text);
     }
 
     private CellXfEntry GetXf(int index)
@@ -337,67 +378,36 @@ internal sealed class WorksheetLoader
         List<ColumnInfo> columnInfos,
         List<ReportRange> merges,
         List<int> rowBreaks,
-        List<int> colBreaks,
-        double defaultRowHeight)
+        List<int> colBreaks)
     {
-        var range = ResolveRange(rawCells, merges, sheet.PrintArea);
-        if (range is null)
-        {
-            return;
-        }
-        sheet.UsedRange = range.Value;
-        sheet.DefaultRowHeightPoint = defaultRowHeight;
-
-        var colWidthByIndex = new Dictionary<int, (double Width, bool Hidden, int Outline)>();
-        foreach (var info in columnInfos)
-        {
-            for (var c = info.Min; c <= info.Max; c++)
-            {
-                colWidthByIndex[c] = (info.Width, info.Hidden, info.OutlineLevel);
-            }
-        }
-
-        for (var c = range.Value.StartColumn; c <= range.Value.EndColumn; c++)
-        {
-            var width = colWidthByIndex.TryGetValue(c, out var ci) ? ci.Width : 8.43d;
-            var hidden = colWidthByIndex.TryGetValue(c, out var ci2) && ci2.Hidden;
-            var outline = colWidthByIndex.TryGetValue(c, out var ci3) ? ci3.Outline : 0;
-            sheet.AddColumnDefinition(new ReportColumn
-            {
-                Index = c,
-                WidthPoint = ConvertExcelColumnWidthToPoint(width, measurementProfile.MaxDigitWidth, measurementProfile.ColumnWidthAdjustment),
-                IsHidden = hidden,
-                OutlineLevel = outline,
-                OriginalExcelWidth = width
-            });
-        }
+        var range = ResolveRange(rawCells, merges, sheet);
+        sheet.EnsureColumnDefinition(range.EndColumn);
 
         foreach (var merge in merges)
         {
             sheet.AddMergedRange(new ReportMergedRange { Range = merge });
         }
 
-        var startColumn = range.Value.StartColumn;
-        var blankStylesByColumn = new ReportCellStyle[range.Value.EndColumn - startColumn + 1];
+        var blankStylesByColumn = new ReportCellStyle[range.EndColumn];
         for (var i = 0; i < blankStylesByColumn.Length; i++)
         {
-            blankStylesByColumn[i] = GetOrBuildStyle(ResolveColumnStyleIndex(columnInfos, startColumn + i));
+            blankStylesByColumn[i] = GetOrBuildStyle(ResolveColumnStyleIndex(columnInfos, i + 1));
         }
 
         var cellLookup = rawCells.ToDictionary(rc => (rc.Row, rc.Column));
 
         // Rows without raw cells only materialize blanks through a visible column style, a merge or a table
-        var anyVisibleBlankStyle = blankStylesByColumn.Any(HasVisibleStyle);
+        var anyVisibleBlankStyle = blankStylesByColumn.Any(static x => x.HasVisibleFormat);
         var rowsWithRawCells = new HashSet<int>(rawCells.Select(static rc => rc.Row));
-        var coveredRows = BuildCoveredRows(range.Value, merges, sheet.Tables);
-        for (var r = range.Value.StartRow; r <= range.Value.EndRow; r++)
+        var coveredRows = BuildCoveredRows(range, merges, sheet.Tables);
+        for (var r = range.StartRow; r <= range.EndRow; r++)
         {
-            if (!anyVisibleBlankStyle && !coveredRows[r - range.Value.StartRow] && !rowsWithRawCells.Contains(r))
+            if (!anyVisibleBlankStyle && !coveredRows[r - range.StartRow] && !rowsWithRawCells.Contains(r))
             {
                 continue;
             }
 
-            for (var c = range.Value.StartColumn; c <= range.Value.EndColumn; c++)
+            for (var c = range.StartColumn; c <= range.EndColumn; c++)
             {
                 if (cellLookup.TryGetValue((r, c), out var raw))
                 {
@@ -405,7 +415,7 @@ internal sealed class WorksheetLoader
                 }
                 else
                 {
-                    var blankStyle = blankStylesByColumn[c - startColumn];
+                    var blankStyle = blankStylesByColumn[c - 1];
                     if (!ShouldMaterializeBlankCell(blankStyle, r, c, merges, sheet.Tables))
                     {
                         continue;
@@ -429,28 +439,21 @@ internal sealed class WorksheetLoader
             rowsWithCells.Add(cell.Row);
         }
 
-        for (var r = range.Value.StartRow; r <= range.Value.EndRow; r++)
+        foreach (var info in rowInfos.Values)
         {
-            if (rowInfos.TryGetValue(r, out var info))
+            sheet.AddRowDefinition(new ReportRow
             {
-                sheet.AddRowDefinition(new ReportRow
-                {
-                    Index = r,
-                    HeightPoint = info.Height,
-                    IsHidden = info.Hidden,
-                    OutlineLevel = info.OutlineLevel
-                });
-            }
-            else if (rowsWithCells.Contains(r))
-            {
-                sheet.AddRowDefinition(new ReportRow
-                {
-                    Index = r,
-                    HeightPoint = defaultRowHeight,
-                    IsHidden = false,
-                    OutlineLevel = 0
-                });
-            }
+                Index = info.Index,
+                HeightPoint = PrintUnits.ToRowHeightPoint(info.Height, measurementProfile),
+                IsHidden = info.Hidden,
+                OutlineLevel = info.OutlineLevel,
+                Style = info.StyleIndex is { } styleIndex ? GetOrBuildStyle(styleIndex) : null
+            });
+        }
+
+        foreach (var row in rowsWithCells)
+        {
+            sheet.EnsureRowDefinition(row);
         }
 
         foreach (var br in rowBreaks)
@@ -463,7 +466,7 @@ internal sealed class WorksheetLoader
         }
 
         sheet.RecalculateLayout();
-        ApplyMerges(sheet);
+        ApplyMerges(sheet, range);
     }
 
     private static bool[] BuildCoveredRows(ReportRange range, List<ReportRange> merges, IEnumerable<ReportTable> tables)
@@ -492,7 +495,7 @@ internal sealed class WorksheetLoader
 
     private static bool ShouldMaterializeBlankCell(ReportCellStyle style, int row, int column, List<ReportRange> merges, IEnumerable<ReportTable> tables)
     {
-        if (HasVisibleStyle(style))
+        if (style.HasVisibleFormat)
         {
             return true;
         }
@@ -516,13 +519,6 @@ internal sealed class WorksheetLoader
         return false;
     }
 
-    private static bool HasVisibleStyle(ReportCellStyle style) =>
-        !style.Fill.BackgroundColorHex.StartsWith("#00", StringComparison.Ordinal) ||
-        (style.Borders.Left.Style != BorderLineStyle.None) ||
-        (style.Borders.Top.Style != BorderLineStyle.None) ||
-        (style.Borders.Right.Style != BorderLineStyle.None) ||
-        (style.Borders.Bottom.Style != BorderLineStyle.None);
-
     private ReportCell BuildCell(RawCell raw)
     {
         return new ReportCell
@@ -531,8 +527,25 @@ internal sealed class WorksheetLoader
             Column = raw.Column,
             Value = raw.Value,
             DisplayText = raw.DisplayText,
-            Style = GetOrBuildStyle(raw.StyleIndex)
+            Style = GetOrBuildStyle(raw.StyleIndex, raw.RunFont)
         };
+    }
+
+    private ReportCellStyle GetOrBuildStyle(int styleIndex, ReportFont? runFont)
+    {
+        var baseStyle = GetOrBuildStyle(styleIndex);
+        if ((runFont is null) || (runFont == baseStyle.Font))
+        {
+            return baseStyle;
+        }
+
+        if (!runStyleCache.TryGetValue((styleIndex, runFont), out var style))
+        {
+            style = baseStyle with { RunFont = runFont };
+            runStyleCache[(styleIndex, runFont)] = style;
+        }
+
+        return style;
     }
 
     private ReportCellStyle GetOrBuildStyle(int styleIndex)
@@ -552,7 +565,7 @@ internal sealed class WorksheetLoader
         var xf = GetXf(styleIndex);
         var font = ((uint)xf.FontId < (uint)styles.Fonts.Length)
             ? styles.Fonts[xf.FontId]
-            : new FontEntry("Calibri", 11d, false, false, false, false, "#FF000000");
+            : new FontEntry("Calibri", 11d, false, false, UnderlineStyle.None, false, "#FF000000");
         var fill = ((uint)xf.FillId < (uint)styles.Fills.Length)
             ? styles.Fills[xf.FillId]
             : new FillEntry(FillPattern.None, "#00000000", "#00000000", null, null, 0);
@@ -594,9 +607,14 @@ internal sealed class WorksheetLoader
             Alignment = new ReportAlignment
             {
                 Horizontal = xf.Horizontal,
-                Vertical = xf.Vertical
+                Vertical = xf.Vertical,
+                Indent = xf.Indent,
+                Direction = xf.Direction,
+                ShrinkToFit = xf.ShrinkToFit,
+                JustifiesLastLine = xf.JustifiesLastLine
             },
-            WrapText = xf.WrapText
+            WrapText = xf.WrapText,
+            IsTextFormat = styles.GetFormatCode(xf.NumFmtId).IsText
         };
     }
 
@@ -644,47 +662,36 @@ internal sealed class WorksheetLoader
         _ => 0.75d
     };
 
-    private static ReportRange? ResolveRange(List<RawCell> cells, List<ReportRange> merges, ReportPrintArea? printArea)
+    private static ReportRange ResolveRange(List<RawCell> cells, IEnumerable<ReportRange> merges, ReportSheet sheet)
     {
-        if ((cells.Count == 0) && (merges.Count == 0) && (printArea is null))
+        var endRow = 0;
+        var endColumn = 0;
+        foreach (var cell in cells)
         {
-            return null;
+            endRow = Math.Max(endRow, cell.Row);
+            endColumn = Math.Max(endColumn, cell.Column);
         }
 
-        var startRow = Int32.MaxValue;
-        var startCol = Int32.MaxValue;
-        var endRow = Int32.MinValue;
-        var endCol = Int32.MinValue;
+        var usedRange = new ReportRange { StartRow = 1, StartColumn = 1, EndRow = endRow, EndColumn = endColumn };
+        usedRange = Extend(usedRange, merges);
+        usedRange = Extend(usedRange, sheet.Tables.Select(static x => x.Range));
+        return Extend(usedRange, sheet.PrintAreas.Select(static x => x.Range));
+    }
 
-        foreach (var c in cells)
+    private static ReportRange Extend(ReportRange usedRange, IEnumerable<ReportRange> ranges)
+    {
+        var endRow = usedRange.EndRow;
+        var endColumn = usedRange.EndColumn;
+        foreach (var target in ranges)
         {
-            startRow = Math.Min(startRow, c.Row);
-            startCol = Math.Min(startCol, c.Column);
-            endRow = Math.Max(endRow, c.Row);
-            endCol = Math.Max(endCol, c.Column);
-        }
-        foreach (var m in merges)
-        {
-            startRow = Math.Min(startRow, m.StartRow);
-            startCol = Math.Min(startCol, m.StartColumn);
-            endRow = Math.Max(endRow, m.EndRow);
-            endCol = Math.Max(endCol, m.EndColumn);
-        }
-        if (printArea is not null)
-        {
-            var r = printArea.Range;
-            startRow = Math.Min(startRow, r.StartRow);
-            startCol = Math.Min(startCol, r.StartColumn);
-            endRow = Math.Max(endRow, r.EndRow);
-            endCol = Math.Max(endCol, r.EndColumn);
+            if (target.CloseEnds(usedRange) is { } range)
+            {
+                endRow = Math.Max(endRow, range.EndRow);
+                endColumn = Math.Max(endColumn, range.EndColumn);
+            }
         }
 
-        if ((startRow == Int32.MaxValue) || (endRow == Int32.MinValue))
-        {
-            return null;
-        }
-
-        return new ReportRange { StartRow = startRow, StartColumn = startCol, EndRow = endRow, EndColumn = endCol };
+        return usedRange with { EndRow = endRow, EndColumn = endColumn };
     }
 
     private static ReportRange ParseRangeRef(string reference)
@@ -707,19 +714,15 @@ internal sealed class WorksheetLoader
         };
     }
 
-    private static void ApplyMerges(ReportSheet sheet)
+    private static void ApplyMerges(ReportSheet sheet, ReportRange range)
     {
         foreach (var merge in sheet.MergedRanges)
         {
-            var info = new ReportMergeInfo
-            {
-                OwnerCellAddress = merge.OwnerCellAddress,
-                Range = merge.Range
-            };
+            var info = new ReportMergeInfo { Range = merge.Range };
 
-            for (var r = merge.Range.StartRow; r <= merge.Range.EndRow; r++)
+            for (var r = merge.Range.StartRow; r <= Math.Min(merge.Range.EndRow, range.EndRow); r++)
             {
-                for (var c = merge.Range.StartColumn; c <= merge.Range.EndColumn; c++)
+                for (var c = merge.Range.StartColumn; c <= Math.Min(merge.Range.EndColumn, range.EndColumn); c++)
                 {
                     var cell = sheet.FindCell(r, c);
                     cell?.Merge = info;
@@ -729,35 +732,6 @@ internal sealed class WorksheetLoader
     }
 
     private static double InchToPoint(double inch) => inch * PointsPerInch;
-
-    private const double ColumnWidthOffset = 0.710625d;
-    private const double DefaultMaxDigitWidth = 7d;
-    private const double ExcelColumnPaddingMultiplier = 2d;
-    private const double ExcelColumnPaddingDivisor = 4d;
-    private const double ExcelColumnPaddingOffsetPixels = 1d;
-    private const double ExcelColumnWidthGranularity = 256d;
-    private const double ExcelColumnWidthRoundingOffset = 128d;
-    private const double ScreenDpi = 96d;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static double ConvertExcelColumnWidthToPoint(double excelWidth, double maxDigitWidth, double adjustment)
-    {
-        var normalizedWidth = Math.Max(0, excelWidth);
-        var effectiveMaxDigitWidth = maxDigitWidth <= 0d ? DefaultMaxDigitWidth : maxDigitWidth;
-        var pixelPadding = (ExcelColumnPaddingMultiplier * Math.Ceiling(effectiveMaxDigitWidth / ExcelColumnPaddingDivisor)) + ExcelColumnPaddingOffsetPixels;
-        double pixelWidth;
-        if (normalizedWidth < 1d)
-        {
-            pixelWidth = normalizedWidth * (effectiveMaxDigitWidth + pixelPadding);
-        }
-        else
-        {
-            var normalizedCharacters = ((ExcelColumnWidthGranularity * normalizedWidth) + Math.Round(ExcelColumnWidthRoundingOffset / effectiveMaxDigitWidth)) / ExcelColumnWidthGranularity;
-            pixelWidth = (normalizedCharacters * effectiveMaxDigitWidth) + pixelPadding;
-        }
-
-        return pixelWidth * PointsPerInch / ScreenDpi * adjustment;
-    }
 
     private static int ResolveColumnStyleIndex(List<ColumnInfo> columnInfos, int column)
     {
@@ -772,9 +746,9 @@ internal sealed class WorksheetLoader
     }
 
     // ReSharper disable NotAccessedPositionalProperty.Local
-    private sealed record RawCell(int Row, int Column, int StyleIndex, ReportCellValue Value, string DisplayText);
+    private sealed record RawCell(int Row, int Column, int StyleIndex, ReportFont? RunFont, ReportCellValue Value, string DisplayText);
 
-    private sealed record RowInfo(int Index, double Height, bool Hidden, int OutlineLevel);
+    private sealed record RowInfo(int Index, double Height, bool Hidden, int OutlineLevel, int? StyleIndex);
 
     private sealed record ColumnInfo(int Min, int Max, double Width, bool Hidden, int OutlineLevel, bool CustomWidth, int StyleIndex);
     // ReSharper restore NotAccessedPositionalProperty.Local

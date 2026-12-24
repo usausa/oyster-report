@@ -4,8 +4,12 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text;
 
+using OysterReport.Internal.Pdf;
+
 internal sealed class SystemFontCatalog
 {
+    private static readonly string[] MetricTables = ["head", "maxp", "hhea", "hmtx", "post", "OS/2", "cmap", "VDMX", "hdmx"];
+
     private static readonly Lazy<SystemFontCatalog> DefaultInstance = new(static () => new SystemFontCatalog(GetDefaultDirectories()));
 
     private static readonly ConcurrentDictionary<string, Lazy<SystemFontCatalog>> DirectoryCatalogs = new(StringComparer.Ordinal);
@@ -52,6 +56,31 @@ internal sealed class SystemFontCatalog
     }
 
     public static byte[] LoadFile(FontFaceEntry face) => FileCache.GetOrAdd(face.Path, File.ReadAllBytes);
+
+    public static TrueTypeFont LoadMetrics(FontFaceEntry face)
+    {
+        using var stream = File.OpenRead(face.Path);
+        var directory = ReadTableDirectory(stream, ReadFaceOffsets(stream)[face.FaceIndex], out _);
+        var tables = new Dictionary<string, (int Offset, int Length)>(StringComparer.Ordinal);
+        var length = 0;
+        foreach (var tag in MetricTables)
+        {
+            if (directory.TryGetValue(tag, out var table))
+            {
+                tables[tag] = (length, table.Length);
+                length += table.Length;
+            }
+        }
+
+        var data = new byte[length];
+        foreach (var (tag, (offset, size)) in tables)
+        {
+            stream.Position = directory[tag].Offset;
+            stream.ReadExactly(data, offset, size);
+        }
+
+        return TrueTypeFont.LoadMetrics(data, tables);
+    }
 
     public static IEnumerable<string> GetDefaultDirectories()
     {
@@ -100,36 +129,10 @@ internal sealed class SystemFontCatalog
     private void IndexFile(string path)
     {
         using var stream = File.OpenRead(path);
-        var header = Read(stream, 0, 12);
-        var faceOffsets = new List<long>();
-        // 'ttcf' = TrueType collection
-        if (BinaryPrimitives.ReadUInt32BigEndian(header) == 0x74746366)
-        {
-            var count = (int)BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(8));
-            var offsets = Read(stream, 12, count * 4);
-            for (var i = 0; i < count; i++)
-            {
-                faceOffsets.Add(BinaryPrimitives.ReadUInt32BigEndian(offsets.AsSpan(i * 4)));
-            }
-        }
-        else
-        {
-            faceOffsets.Add(0);
-        }
-
+        var faceOffsets = ReadFaceOffsets(stream);
         for (var faceIndex = 0; faceIndex < faceOffsets.Count; faceIndex++)
         {
-            var dirHeader = Read(stream, faceOffsets[faceIndex], 12);
-            var isCompactFont = BinaryPrimitives.ReadUInt32BigEndian(dirHeader) == 0x4F54544F; // 'OTTO'
-            int numTables = BinaryPrimitives.ReadUInt16BigEndian(dirHeader.AsSpan(4));
-            var records = Read(stream, faceOffsets[faceIndex] + 12, numTables * 16);
-            var tables = new Dictionary<string, (long Offset, int Length)>(StringComparer.Ordinal);
-            for (var i = 0; i < numTables; i++)
-            {
-                var r = records.AsSpan(i * 16);
-                tables[Encoding.ASCII.GetString(r[..4])] = (BinaryPrimitives.ReadUInt32BigEndian(r[8..]), (int)BinaryPrimitives.ReadUInt32BigEndian(r[12..]));
-            }
-
+            var tables = ReadTableDirectory(stream, faceOffsets[faceIndex], out var isCompactFont);
             if (!tables.TryGetValue("name", out var nameTable) || !tables.TryGetValue("head", out var headTable))
             {
                 continue;
@@ -159,6 +162,42 @@ internal sealed class SystemFontCatalog
 
             FaceCount++;
         }
+    }
+
+    private static List<long> ReadFaceOffsets(FileStream stream)
+    {
+        var header = Read(stream, 0, 12);
+        // 'ttcf' = TrueType collection
+        if (BinaryPrimitives.ReadUInt32BigEndian(header) != 0x74746366)
+        {
+            return [0];
+        }
+
+        var count = (int)BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(8));
+        var offsets = Read(stream, 12, count * 4);
+        var faceOffsets = new List<long>();
+        for (var i = 0; i < count; i++)
+        {
+            faceOffsets.Add(BinaryPrimitives.ReadUInt32BigEndian(offsets.AsSpan(i * 4)));
+        }
+
+        return faceOffsets;
+    }
+
+    private static Dictionary<string, (long Offset, int Length)> ReadTableDirectory(FileStream stream, long faceOffset, out bool isCompactFont)
+    {
+        var header = Read(stream, faceOffset, 12);
+        isCompactFont = BinaryPrimitives.ReadUInt32BigEndian(header) == 0x4F54544F; // 'OTTO'
+        int numTables = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(4));
+        var records = Read(stream, faceOffset + 12, numTables * 16);
+        var tables = new Dictionary<string, (long Offset, int Length)>(StringComparer.Ordinal);
+        for (var i = 0; i < numTables; i++)
+        {
+            var r = records.AsSpan(i * 16);
+            tables[Encoding.ASCII.GetString(r[..4])] = (BinaryPrimitives.ReadUInt32BigEndian(r[8..]), (int)BinaryPrimitives.ReadUInt32BigEndian(r[12..]));
+        }
+
+        return tables;
     }
 
     private static List<string> ReadFamilyNames(byte[] name)

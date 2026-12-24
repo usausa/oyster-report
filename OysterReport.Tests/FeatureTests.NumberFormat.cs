@@ -185,6 +185,28 @@ public sealed partial class FeatureTests
         Assert.Equal((1d, 0d, 0d), GetLetterColor(pdfBytes, "2"));
     }
 
+    [Fact]
+    public void NumberFormatShouldKeepColorOfTextAfterTextIsCleared()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var cell = workbook.AddWorksheet("Report").Cell("A1");
+            cell.Value = "{{Name}}";
+            cell.Style.NumberFormat.Format = "[Red]@";
+        });
+
+        // Act
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = workbook.GetSheet("Report");
+        sheet.ReplacePlaceholder("Name", string.Empty);
+        sheet.SetCellValue(1, 1, "1");
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(NumberFormatShouldKeepColorOfTextAfterTextIsCleared), workbook);
+
+        // Assert
+        Assert.Equal((1d, 0d, 0d), GetLetterColor(pdfBytes, "1"));
+    }
+
     private static (double R, double G, double B) GetLetterColor(byte[] pdfBytes, string letter) =>
         Assert.Single(TestHelper.GetLetters(pdfBytes, 1).Where(x => x.Value == letter).Select(static x => x.FillColor.ToRGBValues()).Distinct());
 }

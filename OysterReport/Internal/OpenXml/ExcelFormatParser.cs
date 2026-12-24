@@ -42,6 +42,7 @@ internal sealed class ExcelFormatParser
     private bool isDecimal;
     private bool hasGrouping;
     private bool hasAmPm;
+    private bool hasMarks;
 
     public static ExcelFormatSection[] Parse(string code)
     {
@@ -79,11 +80,13 @@ internal sealed class ExcelFormatParser
             case '\\' when code.Length > 1:
                 literal.Append(code[1]);
                 return 2;
-            case '_' when code.Length > 1:
+            case '_' when (code.Length > 1) && (code[1] == ' '):
                 literal.Append(' ');
                 return 2;
+            case '_' when code.Length > 1:
+                return AddMark(LayoutMarks.Blank, code[1]);
             case '*' when code.Length > 1:
-                return 2;
+                return AddMark(LayoutMarks.Fill, code[1]);
             case '[':
                 return ReadBracket(code);
             case '0' or '#' or '?':
@@ -105,6 +108,13 @@ internal sealed class ExcelFormatParser
             default:
                 return ReadKeyword(code);
         }
+    }
+
+    private int AddMark(char mark, char value)
+    {
+        literal.Append(mark).Append(value);
+        hasMarks = true;
+        return 2;
     }
 
     private int ReadQuoted(ReadOnlySpan<char> code)
@@ -207,6 +217,7 @@ internal sealed class ExcelFormatParser
             hasGrouping |= commas > 0;
         }
         commas = 0;
+        hasMarks |= code[..length].Contains('?');
 
         Add(ExcelFormatTokenType.Digit, length, code[..length].ToString());
         return length;
@@ -390,6 +401,7 @@ internal sealed class ExcelFormatParser
         {
             Type = type,
             Tokens = [.. tokens],
+            HasMarks = hasMarks || (type == ExcelFormatSectionType.Fraction),
             Color = color,
             Condition = condition,
             Numeral = numeral,

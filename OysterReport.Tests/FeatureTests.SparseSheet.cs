@@ -106,4 +106,60 @@ public sealed partial class FeatureTests
         Assert.Contains("Third", text, StringComparison.Ordinal);
         Assert.Contains("Footer", text, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void SparseSheetShouldRenderValueSetOutsideUsedRange()
+    {
+        // Arrange: the column style, or the default style, applies to the cells that the template does not have
+        using var stream = CreatePagingWorkbook(1, 1, postProcess: static document =>
+        {
+            var stylesheet = document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!;
+            stylesheet.Fonts!.Elements<Font>().First().Color = new Color { Rgb = "FF00FF00" };
+            stylesheet.Fonts.Append(new Font(new FontSize { Val = 20d }, new Color { Rgb = "FF0000FF" }, new FontName { Val = "Arial" }));
+            stylesheet.CellFormats!.Append(new CellFormat { FontId = (uint)stylesheet.Fonts.Elements<Font>().Count() - 1, ApplyFont = true });
+            var styleIndex = (uint)stylesheet.CellFormats.Elements<CellFormat>().Count() - 1;
+            TestWorkbookFactory.SetSheetFormat(
+                document,
+                new SheetFormatProperties { DefaultRowHeight = 100d, DefaultColumnWidth = 20d },
+                new Column { Min = 6, Max = 6, Width = 20d, CustomWidth = true, Style = styleIndex });
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+
+        // Act
+        sheet.SetCellValue(10, 5, "Plain");
+        sheet.SetCellValue(10, 6, "Styled");
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(SparseSheetShouldRenderValueSetOutsideUsedRange), workbook);
+
+        // Assert: row 10 and columns 5 and 6 are on the last of the four pages
+        Assert.Equal(["R1C1", string.Empty, string.Empty, "PlainStyled"], GetPageTexts(pdfBytes));
+        var letters = TestHelper.GetLetters(pdfBytes, 4);
+        Assert.Equal(11.04d, letters[0].FontSize, 2);
+        Assert.Equal((0d, 1d, 0d), letters[0].Color.ToRGBValues());
+        Assert.Equal(36d + 1.92d, letters[0].StartBaseLine.X, 2);
+        Assert.Equal(20.04d, letters[5].FontSize, 2);
+        Assert.Equal((0d, 0d, 1d), letters[5].Color.ToRGBValues());
+        Assert.Equal(36d + 3.36d + 110.4d, letters[5].StartBaseLine.X, 2);
+    }
+
+    [Fact]
+    public void SparseSheetShouldPrintBlankRowsOfTable()
+    {
+        // Arrange
+        using var stream = CreatePagingWorkbook(12, 2, static sheet =>
+        {
+            sheet.Range("A1:B12").Clear();
+            sheet.Cell("A1").Value = "Name";
+            sheet.Cell("B1").Value = "Price";
+            sheet.Range("A1:B12").CreateTable("Items").Theme = XLTableTheme.TableStyleMedium2;
+        });
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(SparseSheetShouldPrintBlankRowsOfTable), stream);
+
+        // Assert: the stripes of rows 10 and 12 are on the second page
+        Assert.Equal(["NamePrice", string.Empty], GetPageTexts(pdfBytes));
+        var stripe = TestHelper.GetFillColors(pdfBytes, 1).GroupBy(static x => x).Single(static x => x.Count() == 8).Key;
+        Assert.Equal([1, 1, 3, 3], TestHelper.GetFilledRects(pdfBytes, 2, stripe).Select(static x => (int)Math.Round((x.Y - 36d) / 90.6d)));
+    }
 }

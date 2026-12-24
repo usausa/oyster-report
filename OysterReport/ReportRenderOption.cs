@@ -4,14 +4,16 @@ using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 
+using OysterReport.Internal;
+
 [ExcludeFromCodeCoverage]
 public sealed record ReportRenderOption
 {
     // Resolves page size (pt) from the paper size
-    public Func<PaperSize, (double Width, double Height)> PageSizeResolver { get; set; } = ResolveDefaultPageSize;
+    public Func<PaperSize, (double Width, double Height)> PageSizeResolver { get; set; } = PaperSizes.DefaultResolver;
 
-    // Horizontal padding for cell text (pt)
-    public double HorizontalCellTextPadding { get; set; } = 2d;
+    // Horizontal padding for cell text (pt); null uses the padding of Excel
+    public double? HorizontalCellTextPadding { get; set; }
 
     // Default font size for cell text (pt)
     public double DefaultCellFontSize { get; set; } = 11d;
@@ -85,12 +87,4 @@ public sealed record ReportRenderOption
             ["Times New Roman"] = ["Liberation Serif", "Tinos"],
             ["Courier New"] = ["Liberation Mono", "Cousine"]
         });
-
-    private static (double Width, double Height) ResolveDefaultPageSize(PaperSize paperSize) =>
-        paperSize switch
-        {
-            PaperSize.LetterPaper => (612d, 792d),
-            PaperSize.LegalPaper => (612d, 1008d),
-            _ => (595.28d, 841.89d)
-        };
 }

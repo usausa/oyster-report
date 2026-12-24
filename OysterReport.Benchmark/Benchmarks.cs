@@ -123,7 +123,22 @@ public class RenderPlanBenchmark
     }
 
     [Benchmark]
-    public int BuildPlan() => PdfRenderPlanner.BuildPlan(workbook).Count;
+    public int BuildPlan()
+    {
+        var sheetPlan = PdfRenderPlanner.BuildPlan(workbook)[0];
+        var layout = sheetPlan.Layout!;
+        var composer = new PdfPageComposer(workbook.Sheets[0], layout, layout.TextStyles!, new ReportRenderOption());
+        using var cells = new PooledList<PdfCellRenderInfo>();
+        var images = new List<PdfImageRenderInfo>();
+        var count = 0;
+        foreach (var page in sheetPlan.Pages)
+        {
+            composer.Compose(page.Page, cells, images);
+            count += cells.Count;
+        }
+
+        return count;
+    }
 }
 
 // End-to-end PDF generation for a sheet containing images

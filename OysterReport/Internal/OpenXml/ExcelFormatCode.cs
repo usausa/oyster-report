@@ -14,6 +14,8 @@ internal sealed class ExcelFormatCode
 
     public bool IsDateTime { get; }
 
+    public bool IsText => numberSections.Length == 0;
+
     private ExcelFormatCode(ExcelFormatSection[] numberSections, ExcelFormatSection? textSection)
     {
         this.numberSections = numberSections;
@@ -83,9 +85,28 @@ internal sealed class ExcelFormatCode
         if (section is null)
         {
             ExcelNumberWriter.WriteGeneral(ref builder, value);
+            return new ExcelFormattedText(builder.ToStringAndClear(), default, IsText ? GetGeneralText(value < 0) : LayoutMarks.OverflowText);
         }
 
-        return new ExcelFormattedText(builder.ToStringAndClear(), section?.Color ?? default);
+        var text = builder.ToStringAndClear();
+        var layoutText = section.HasGeneral ? WriteGeneralLayout(section, value) : null;
+        return section.HasMarks
+            ? new ExcelFormattedText(LayoutMarks.Remove(text), section.Color, layoutText ?? text)
+            : new ExcelFormattedText(text, section.Color, layoutText);
+    }
+
+    private static string GetGeneralText(bool isNegative) => isNegative ? LayoutMarks.NegativeGeneralText : LayoutMarks.GeneralText;
+
+    private static string WriteGeneralLayout(ExcelFormatSection section, double value)
+    {
+        var isNegative = section.HasSign && (value < 0);
+        if (section.IsValueOnly)
+        {
+            return GetGeneralText(isNegative);
+        }
+
+        var tokens = String.Concat(section.Tokens.Select(static x => x.Type == ExcelFormatTokenType.General ? LayoutMarks.GeneralText : x.Text));
+        return isNegative ? $"-{tokens}" : tokens;
     }
 
     private ExcelFormatSection? Write(ref DefaultInterpolatedStringHandler builder, double value, bool date1904)
@@ -118,7 +139,15 @@ internal sealed class ExcelFormatCode
             return new ExcelFormattedText(value, default);
         }
 
-        return new ExcelFormattedText(textSection.IsValueOnly ? value : WriteText(textSection, value), textSection.Color);
+        if (textSection.IsValueOnly)
+        {
+            return new ExcelFormattedText(value, textSection.Color);
+        }
+
+        var text = WriteText(textSection, textSection.HasMarks ? LayoutMarks.Exclude(value) : value);
+        return textSection.HasMarks
+            ? new ExcelFormattedText(LayoutMarks.Remove(text), textSection.Color, text)
+            : new ExcelFormattedText(text, textSection.Color);
     }
 
     [SkipLocalsInit]

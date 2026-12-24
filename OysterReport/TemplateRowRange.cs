@@ -37,19 +37,12 @@ public sealed class TemplateRowRange
         var newStartRow = afterRange.EndRow + 1;
         var rowCount = RowCount;
 
-        var sourceStartRow = (newStartRow <= StartRow) ? StartRow + rowCount : StartRow;
-
-        sheet.InsertEmptyRowsAt(newStartRow, rowCount);
+        sheet.InsertCopiedRowsAt(newStartRow, StartRow, EndRow);
 
         if (newStartRow <= StartRow)
         {
             StartRow += rowCount;
             EndRow += rowCount;
-        }
-
-        for (var offset = 0; offset < rowCount; offset++)
-        {
-            sheet.CopyRowContent(sourceStartRow + offset, newStartRow + offset);
         }
 
         return new TemplateRowRange(sheet, newStartRow, newStartRow + rowCount - 1);
@@ -145,13 +138,6 @@ public sealed class TemplateRowRange
 
     private void SetCellValueCore(int row, int column, string value)
     {
-        var cell = sheet.FindCell(row, column);
-        if (cell is null)
-        {
-            cell = new ReportCell { Row = row, Column = column };
-            sheet.AddCell(cell);
-            sheet.EnsureRowDefinition(row);
-        }
-        TemplateSheet.SetCellText(cell, value);
+        TemplateSheet.SetCellText(sheet.GetOrAddCell(row, column), value);
     }
 }

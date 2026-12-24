@@ -2,53 +2,51 @@ namespace OysterReport.Internal;
 
 using System.Collections.Concurrent;
 
-using OysterReport.Internal.Pdf;
-
 internal static class FontMetricsHelper
 {
-    private const double ReferenceScreenDpi = 96d;
-    private const double PointsPerInch = 72d;
+    private static readonly ConcurrentDictionary<FontFaceEntry, FontDesign?> Designs = new();
 
-    private static readonly ConcurrentDictionary<FontFaceEntry, TrueTypeFont?> FontCache = new();
-
-    public static double? MeasureMaxDigitWidth(string fontFamilyName, double fontSizePoints, FontLocator? locator = null)
+    public static StandardFontMetrics? Measure(string fontFamilyName, double fontSizePoints, ReportRenderOption renderOption)
     {
         if (String.IsNullOrWhiteSpace(fontFamilyName) || (fontSizePoints <= 0d))
         {
             return null;
         }
 
-        if (!(locator ?? FontLocator.Default).TryResolve(fontFamilyName, false, false, out var face, out _, out _))
+        if (StandardFontTable.Find(fontFamilyName, fontSizePoints) is { } known)
         {
-            return null;
+            return known;
         }
 
-        var font = FontCache.GetOrAdd(face, static entry =>
+        return FontLocator.Create(renderOption).TryResolve(fontFamilyName, false, false, out var face, out _, out _) && (LoadDesign(face) is { } design)
+            ? StandardFontMetrics.Create(fontSizePoints, design)
+            : null;
+    }
+
+    public static FontDesign? FindDesign(string fontFamilyName, bool bold, FontLocator locator)
+    {
+        var font = StandardFontTable.FindFont(fontFamilyName);
+        var known = bold ? font?.Bold : font?.Regular;
+        if (((font is null) || font.HasDeviceMetrics) &&
+            locator.TryResolveFamily(fontFamilyName, bold, false, out var face, out var simulateBold, out _) &&
+            (LoadDesign(face) is { } design))
+        {
+            return simulateBold ? design with { IsEmboldened = true } : design;
+        }
+
+        return known;
+    }
+
+    private static FontDesign? LoadDesign(FontFaceEntry face) =>
+        Designs.GetOrAdd(face, static entry =>
         {
             try
             {
-                return TrueTypeFont.Load(SystemFontCatalog.LoadFile(entry), entry.FaceIndex);
+                return SystemFontCatalog.LoadMetrics(entry).Design;
             }
-            catch (Exception ex) when (ex is InvalidDataException or ArgumentException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or IndexOutOfRangeException)
             {
                 return null;
             }
         });
-        if (font is null)
-        {
-            return null;
-        }
-
-        // Excel MaxDigitWidth is measured at 96 dpi: pt * (96/72) => pixel
-        var pixelSize = fontSizePoints * ReferenceScreenDpi / PointsPerInch;
-        var maxAdvance = 0;
-        for (var ch = '0'; ch <= '9'; ch++)
-        {
-            maxAdvance = Math.Max(maxAdvance, font.GetAdvanceWidth(font.GetGlyphId(ch)));
-        }
-
-        // [Skia/GDI compat] hinted advances are whole pixels; rounding the linear advance reproduces them
-        var width = Math.Round(maxAdvance * pixelSize / font.UnitsPerEm, MidpointRounding.AwayFromZero);
-        return width > 0d ? width : null;
-    }
 }

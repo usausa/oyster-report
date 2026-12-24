@@ -70,11 +70,57 @@ internal readonly record struct ReportRange
 
     public int EndColumn { get; init; }
 
+    public bool IsSingleCell => (StartRow == EndRow) && (StartColumn == EndColumn);
+
+    public bool CoversAllRows => (StartRow == 1) && (EndRow == AddressHelper.MaxRow);
+
+    public bool CoversAllColumns => (StartColumn == 1) && (EndColumn == AddressHelper.MaxColumn);
+
+    public bool HasOpenEnd => (EndRow == AddressHelper.MaxRow) || (EndColumn == AddressHelper.MaxColumn);
+
     public bool Contains(int row, int column) =>
         (row >= StartRow) &&
         (row <= EndRow) &&
         (column >= StartColumn) &&
         (column <= EndColumn);
+
+    public bool Intersects(ReportRange other) =>
+        (StartRow <= other.EndRow) &&
+        (EndRow >= other.StartRow) &&
+        (StartColumn <= other.EndColumn) &&
+        (EndColumn >= other.StartColumn);
+
+    public ReportRange? CloseEnds(ReportRange usedRange)
+    {
+        var range = this with
+        {
+            EndRow = EndRow == AddressHelper.MaxRow ? usedRange.EndRow : EndRow,
+            EndColumn = EndColumn == AddressHelper.MaxColumn ? usedRange.EndColumn : EndColumn
+        };
+        return (range.StartRow <= range.EndRow) && (range.StartColumn <= range.EndColumn) ? range : null;
+    }
+
+    public bool SpansInsertion(int insertAtRow) => (StartRow < insertAtRow) && (EndRow >= insertAtRow);
+
+    public ReportRange InsertRows(int insertAtRow, int count) =>
+        this with
+        {
+            StartRow = StartRow >= insertAtRow ? StartRow + count : StartRow,
+            EndRow = (EndRow >= insertAtRow) && (EndRow < AddressHelper.MaxRow) ? EndRow + count : EndRow
+        };
+
+    public ReportRange? DeleteRows(int startRow, int endRow)
+    {
+        var count = endRow - startRow + 1;
+        var newStartRow = StartRow > endRow ? StartRow - count : Math.Min(StartRow, startRow);
+        var newEndRow = EndRow > endRow ? EndRow - count : Math.Min(EndRow, startRow - 1);
+        if (EndRow == AddressHelper.MaxRow)
+        {
+            newEndRow = EndRow;
+        }
+
+        return newEndRow < newStartRow ? null : this with { StartRow = newStartRow, EndRow = newEndRow };
+    }
 
     public override string ToString()
     {

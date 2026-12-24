@@ -30,16 +30,13 @@ public sealed class TemplateRow
     public TemplateRow InsertCopyAfter(TemplateRow afterRow)
     {
         var newRowNumber = afterRow.RowNumber + 1;
-        var sourceRowNum = (newRowNumber <= RowNumber) ? RowNumber + 1 : RowNumber;
 
-        sheet.InsertEmptyRowsAt(newRowNumber, 1);
+        sheet.InsertCopiedRowsAt(newRowNumber, RowNumber, RowNumber);
 
         if (newRowNumber <= RowNumber)
         {
             RowNumber++;
         }
-
-        sheet.CopyRowContent(sourceRowNum, newRowNumber);
 
         return new TemplateRow(sheet, newRowNumber);
     }

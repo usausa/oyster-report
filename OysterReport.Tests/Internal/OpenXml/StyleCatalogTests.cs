@@ -68,7 +68,46 @@ public sealed class StyleCatalogTests
 
         // Assert
         Assert.Contains(styles.Fonts, f =>
-            f is { Name: "Arial", Size: 14d, Bold: true, Italic: true, Underline: true, Strike: true });
+            f is { Name: "Arial", Size: 14d, Bold: true, Italic: true, Underline: UnderlineStyle.Single, Strike: true });
+    }
+
+    [Fact]
+    public void LoadShouldReadUnderlineByValue()
+    {
+        // Arrange
+        string[] names = ["None", "Default", "Single", "Double", "SingleAccounting", "DoubleAccounting"];
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            workbook =>
+            {
+                var sheet = workbook.AddWorksheet("Report");
+                for (var i = 0; i < names.Length; i++)
+                {
+                    var cell = sheet.Cell(i + 1, 1);
+                    cell.Value = names[i];
+                    cell.Style.Font.FontName = names[i];
+                    cell.Style.Font.Underline = XLFontUnderlineValues.Single;
+                }
+            },
+            document =>
+            {
+                var fonts = document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!.Fonts!.Elements<Font>().ToDictionary(static x => x.FontName!.Val!.Value!);
+                fonts["None"].Underline = new Underline { Val = UnderlineValues.None };
+                fonts["Default"].Underline = new Underline();
+                fonts["Double"].Underline = new Underline { Val = UnderlineValues.Double };
+                fonts["SingleAccounting"].Underline = new Underline { Val = UnderlineValues.SingleAccounting };
+                fonts["DoubleAccounting"].Underline = new Underline { Val = UnderlineValues.DoubleAccounting };
+            });
+
+        // Act
+        var styles = LoadStyles(stream);
+
+        // Assert
+        Assert.Equal(UnderlineStyle.None, Assert.Single(styles.Fonts, static x => x.Name == "None").Underline);
+        Assert.Equal(UnderlineStyle.Single, Assert.Single(styles.Fonts, static x => x.Name == "Default").Underline);
+        Assert.Equal(UnderlineStyle.Single, Assert.Single(styles.Fonts, static x => x.Name == "Single").Underline);
+        Assert.Equal(UnderlineStyle.Double, Assert.Single(styles.Fonts, static x => x.Name == "Double").Underline);
+        Assert.Equal(UnderlineStyle.SingleAccounting, Assert.Single(styles.Fonts, static x => x.Name == "SingleAccounting").Underline);
+        Assert.Equal(UnderlineStyle.DoubleAccounting, Assert.Single(styles.Fonts, static x => x.Name == "DoubleAccounting").Underline);
     }
 
     [Fact]
@@ -87,6 +126,31 @@ public sealed class StyleCatalogTests
         Assert.NotEmpty(styles.Fonts);
         Assert.Equal(styles.Fonts[0].Name, styles.DefaultFontName);
         Assert.Equal(styles.Fonts[0].Size, styles.DefaultFontSize);
+    }
+
+    [Fact]
+    public void LoadShouldUseFontOfNormalStyleAsDefault()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "Hello",
+            static document =>
+            {
+                var stylesheet = document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!;
+                var fontId = (uint)stylesheet.Fonts!.Elements<Font>().Count();
+                stylesheet.Fonts.Append(new Font(new FontSize { Val = 10d }, new FontName { Val = "Meiryo UI" }));
+                var formatId = (uint)stylesheet.CellStyleFormats!.Elements<CellFormat>().Count();
+                stylesheet.CellStyleFormats.Append(new CellFormat { FontId = fontId });
+                stylesheet.CellStyles!.PrependChild(new CellStyle { Name = "Comma", FormatId = 0u, BuiltinId = 3u });
+                stylesheet.CellStyles.Elements<CellStyle>().First(static x => x.BuiltinId?.Value == 0u).FormatId = formatId;
+            });
+
+        // Act
+        var styles = LoadStyles(stream);
+
+        // Assert
+        Assert.Equal("Meiryo UI", styles.DefaultFontName);
+        Assert.Equal(10d, styles.DefaultFontSize);
     }
 
     //--------------------------------------------------------------------------------
@@ -155,6 +219,62 @@ public sealed class StyleCatalogTests
         // Assert
         Assert.Contains(styles.CellXfs, x =>
             x is { Horizontal: HorizontalAlignment.Center, Vertical: VerticalAlignment.Top, WrapText: true });
+    }
+
+    [Fact]
+    public void LoadShouldReadTextLayoutOfAlignment()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var alignment = workbook.AddWorksheet("Report").Cell("A1").Style.Alignment;
+            alignment.Horizontal = XLAlignmentHorizontalValues.Distributed;
+            alignment.Indent = 3;
+            alignment.TextRotation = 255;
+            alignment.ShrinkToFit = true;
+            alignment.JustifyLastLine = true;
+        });
+
+        // Act
+        var styles = LoadStyles(stream);
+
+        // Assert
+        Assert.Contains(styles.CellXfs, static x =>
+            x is { Horizontal: HorizontalAlignment.Distributed, Indent: 3, Direction: TextDirection.Stacked, ShrinkToFit: true, JustifiesLastLine: true });
+        Assert.Contains(styles.CellXfs, static x =>
+            x is { Horizontal: HorizontalAlignment.General, Indent: 0, Direction: TextDirection.Horizontal, ShrinkToFit: false, JustifiesLastLine: false });
+    }
+
+    //--------------------------------------------------------------------------------
+    // Rich text
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("<t>あ</t>", null)]
+    [InlineData("<r><t>あ</t></r>", null)]
+    [InlineData("<r><rPr/><t>あ</t></r>", null)]
+    [InlineData("<r><rPr><b/></rPr><t>あ</t></r>", "Meiryo UI 10 True False None False #FF000000")]
+    [InlineData("<r><rPr><rFont val=\"Arial\"/></rPr><t>あ</t></r>", "Arial 10 False False None False #FF000000")]
+    [InlineData("<r><rPr><sz val=\"20\"/><i/><strike/><color rgb=\"FFFF0000\"/></rPr><t>あ</t></r>", "Meiryo UI 20 False True None True #FFFF0000")]
+    [InlineData("<r><rPr><b val=\"0\"/><u val=\"double\"/></rPr><t>あ</t></r>", "Meiryo UI 10 False False Double False #FF000000")]
+    [InlineData("<r><rPr><b/></rPr><t>あ</t></r><r><rPr><b/></rPr><t>い</t></r>", "Meiryo UI 10 True False None False #FF000000")]
+    [InlineData("<r><rPr><b/></rPr><t>あ</t></r><r><rPr><i/></rPr><t></t></r>", "Meiryo UI 10 True False None False #FF000000")]
+    [InlineData("<r><rPr><b/></rPr><t>あ</t></r><r><rPr><i/></rPr><t>い</t></r>", null)]
+    [InlineData("<r><t>あ</t></r><r><rPr><b/></rPr><t>い</t></r>", null)]
+    public void ResolveRunFontShouldReturnFontOfWholeText(string content, string? expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "placeholder",
+            static document => TestWorkbookFactory.SetStandardFont(document, "Meiryo UI", 10d));
+        var styles = LoadStyles(stream);
+        var item = new SharedStringItem($"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{content}</si>");
+
+        // Act
+        var result = styles.ResolveRunFont(item);
+
+        // Assert
+        Assert.Equal(expected, result is null ? null : $"{result.Name} {result.Size} {result.Bold} {result.Italic} {result.Underline} {result.Strikeout} {result.ColorHex}");
     }
 
     //--------------------------------------------------------------------------------

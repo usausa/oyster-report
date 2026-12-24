@@ -610,6 +610,62 @@ public sealed class ExcelFormatCodeTests
     }
 
     //--------------------------------------------------------------------------------
+    // Format - Layout
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("0", 5d, null)]
+    [InlineData("yyyy/m/d", 45672d, null)]
+    [InlineData("_ 0_-", 5d, " 5{-")]
+    [InlineData("* 0", 5d, "} 5")]
+    [InlineData("_ * #,##0_ ;_ * -#,##0_ ", 1234d, " } 1,234 ")]
+    [InlineData("_ * #,##0_ ;_ * -#,##0_ ", -1234d, " } -1,234 ")]
+    [InlineData("0.0?", 1.5d, "1.5{0")]
+    [InlineData("?,??0", 5d, "{0{,{0{05")]
+    [InlineData("General", 1.5d, "#")]
+    [InlineData("General", -1.5d, "-#")]
+    [InlineData("@", 1.5d, "#")]
+    [InlineData("@", -1.5d, "-#")]
+    [InlineData("Generalx", 1.5d, "#x")]
+    [InlineData("* General", -1.5d, "-} #")]
+    [InlineData("yyyy/m/d", -1d, "!")]
+    public void FormatShouldKeepMarksOfLayout(string code, double value, string? expected)
+    {
+        Assert.Equal(expected, ShowMarks(ExcelFormatCode.Parse(code).Format(value).LayoutText));
+    }
+
+    [Theory]
+    [InlineData("@", null)]
+    [InlineData("General", null)]
+    [InlineData("@_ ", null)]
+    [InlineData("@_-", "あ{-")]
+    [InlineData("0;-0;0;* @", "} あ")]
+    public void FormatShouldKeepMarksOfTextLayout(string code, string? expected)
+    {
+        Assert.Equal(expected, ShowMarks(ExcelFormatCode.Parse(code).Format("あ").LayoutText));
+    }
+
+    [Theory]
+    [InlineData("@\"様\"", "あ{い}う#え!様", null)]
+    [InlineData("@_-", "あいうえ ", "あいうえ{-")]
+    public void FormatShouldNotReadMarksInValue(string code, string expected, string? expectedLayout)
+    {
+        // Arrange
+        var value = $"あ{LayoutMarks.Blank}い{LayoutMarks.Fill}う{LayoutMarks.General}え{LayoutMarks.Overflow}";
+
+        // Act
+        var result = ExcelFormatCode.Parse(code).Format(value);
+
+        // Assert
+        Assert.Equal(expected, ShowMarks(result.Text));
+        Assert.Equal(expectedLayout, ShowMarks(result.LayoutText));
+    }
+
+    // "{" is a blank as wide as the next letter, "}" repeats the next letter, "#" is a number of General, and "!" is a value that fills the cell with "#"
+    private static string? ShowMarks(string? text) =>
+        text?.Replace(LayoutMarks.Blank, '{').Replace(LayoutMarks.Fill, '}').Replace(LayoutMarks.General, '#').Replace(LayoutMarks.Overflow, '!');
+
+    //--------------------------------------------------------------------------------
     // Format - Color
     //--------------------------------------------------------------------------------
 

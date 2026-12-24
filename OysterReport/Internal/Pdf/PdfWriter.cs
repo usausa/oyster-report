@@ -20,6 +20,7 @@ internal sealed class PdfDocumentWriter
     private readonly List<long> offsets = [0];
     private readonly List<int> pageIds = [];
     private readonly List<PdfEmbeddedFont> fonts = [];
+    private readonly Dictionary<TrueTypeFont, PdfEmbeddedFont> fontsByFace = [];
     private readonly Dictionary<byte, int> alphaStates = [];
     private readonly int pagesId;
 
@@ -98,11 +99,16 @@ internal sealed class PdfDocumentWriter
         z.Write(data);
     }
 
-    public PdfEmbeddedFont AddFont(TrueTypeFont font)
+    internal PdfEmbeddedFont GetFont(TrueTypeFont face)
     {
-        var f = new PdfEmbeddedFont(font, string.Create(CultureInfo.InvariantCulture, $"F{fonts.Count + 1}"), this);
-        fonts.Add(f);
-        return f;
+        if (!fontsByFace.TryGetValue(face, out var font))
+        {
+            font = new PdfEmbeddedFont(face, string.Create(CultureInfo.InvariantCulture, $"F{fonts.Count + 1}"), this);
+            fonts.Add(font);
+            fontsByFace[face] = font;
+        }
+
+        return font;
     }
 
     internal int GetAlphaState(byte alpha)
@@ -245,6 +251,8 @@ internal sealed class PdfPageCanvas
 
     public void Restore() => Content.Write("Q\n"u8);
 
+    public void Scale(double scale) => Op(Content, $"{scale} 0 0 {scale} 0 {Height * (1d - scale)} cm");
+
     private double Y(double y) => Height - y;
 
     public void ClipRect(double x, double y, double w, double h) => Op(Content, $"{x} {Y(y + h)} {w} {h} re W n");
@@ -332,27 +340,65 @@ internal sealed class PdfPageCanvas
     }
 
     // skew: 0 for upright, sin(20deg) for PDFsharp-compatible italic simulation
-    public void ShowText(PdfEmbeddedFont font, double size, PdfColor color, double x, double baseline, string text, double skew)
+    public void ShowText(in PdfTextStyle style, double x, double baseline, ReadOnlySpan<char> text)
     {
+        var font = document.GetFont(style.Face);
         UsedFonts.Add(font);
         _ = font.Id;
         Save();
-        SetFill(color);
+        SetFill(style.Color);
         Content.Write("BT /"u8);
         Content.WriteAscii(font.Name);
         Content.Write((byte)' ');
-        Content.WriteNumber(size);
-        Content.Write(" Tf 1 0 "u8);
-        Content.WriteNumber(skew);
-        Content.Write(" 1 "u8);
+        Content.WriteNumber(style.Size);
+        Content.Write(" Tf "u8);
+        if (!style.CharacterSpacing.Equals(0d))
+        {
+            Content.WriteNumber(style.CharacterSpacing);
+            Content.Write(" Tc "u8);
+        }
+
+        switch (style.Direction)
+        {
+            case TextDirection.Up:
+                Content.Write("0 "u8);
+                Content.WriteNumber(style.WidthScale);
+                Content.Write(" -1 "u8);
+                Content.WriteNumber(style.Skew);
+                Content.Write((byte)' ');
+                break;
+            case TextDirection.Down:
+                Content.Write("0 "u8);
+                Content.WriteNumber(-style.WidthScale);
+                Content.Write(" 1 "u8);
+                Content.WriteNumber(-style.Skew);
+                Content.Write((byte)' ');
+                break;
+            default:
+                Content.WriteNumber(style.WidthScale);
+                Content.Write(" 0 "u8);
+                Content.WriteNumber(style.Skew);
+                Content.Write(" 1 "u8);
+                break;
+        }
+
         Content.WriteNumber(x);
         Content.Write((byte)' ');
         Content.WriteNumber(Y(baseline));
         Content.Write(" Tm <"u8);
-        font.EncodeTo(text, Content);
+        font.EncodeTo(text, style.Direction == TextDirection.Stacked, Content);
         Content.Write("> Tj ET\n"u8);
         Restore();
     }
+}
+
+internal readonly record struct PdfTextStyle(TrueTypeFont Face, double Size, PdfColor Color, double Skew)
+{
+    public TextDirection Direction { get; init; }
+
+    public double CharacterSpacing { get; init; }
+
+    public double WidthScale { get; init; } = 1d;
 }
 
 [InterpolatedStringHandler]
@@ -401,11 +447,16 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
 
     public TrueTypeFont Font { get; } = font;
 
-    public void EncodeTo(string text, PdfByteBuffer output)
+    public void EncodeTo(ReadOnlySpan<char> text, bool isStacked, PdfByteBuffer output)
     {
         foreach (var rune in text.EnumerateRunes())
         {
-            var gid = Font.GetGlyphId(rune.Value);
+            if (CellFont.IsInvisible(rune.Value))
+            {
+                continue;
+            }
+
+            var gid = isStacked ? Font.GetVerticalGlyphId(rune.Value) : Font.GetGlyphId(rune.Value);
             var code = subset.IncludeGlyph(gid);
             ((ushort)code).TryFormat(output.GetSpan(4), out var written, "X4", CultureInfo.InvariantCulture);
             output.Advance(written);

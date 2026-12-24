@@ -1,7 +1,5 @@
 namespace OysterReport.Tests.Internal.OpenXml;
 
-using DocumentFormat.OpenXml.Packaging;
-
 using OysterReport.Internal;
 
 public sealed class DrawingLoaderTests
@@ -56,8 +54,7 @@ public sealed class DrawingLoaderTests
         Assert.Equal("Logo", image.Name);
         Assert.Equal("B2", image.FromCellAddress);
         Assert.Equal("D5", image.ToCellAddress);
-        Assert.True(image.WidthPoint > 0);
-        Assert.True(image.HeightPoint > 0);
+        Assert.Equal(ReportDrawingPlacement.TwoCell, image.Placement);
         Assert.False(image.ImageBytes.IsEmpty);
         Assert.Equal(OnePxPng.Length, image.ImageBytes.Length);
         Assert.Equal(OnePxPng, image.ImageBytes.ToArray());
@@ -84,7 +81,7 @@ public sealed class DrawingLoaderTests
         var images = LoadDrawings(stream);
 
         // Assert
-        Assert.Equal(2, images.Length);
+        Assert.Equal(2, images.Count);
         Assert.Contains(images, i => i is { Name: "First", FromCellAddress: "A1" });
         Assert.Contains(images, i => i is { Name: "Second", FromCellAddress: "D1" });
     }
@@ -115,16 +112,17 @@ public sealed class DrawingLoaderTests
         Assert.Equal("Pinned", image.Name);
         Assert.Equal("C3", image.FromCellAddress);
         Assert.Null(image.ToCellAddress);
-        Assert.True(image.WidthPoint > 0);
-        Assert.True(image.HeightPoint > 0);
+        Assert.Equal(ReportDrawingPlacement.OneCell, image.Placement);
+        Assert.Equal(37.5d, image.WidthPoint, 3);
+        Assert.Equal(22.5d, image.HeightPoint, 3);
     }
 
     //--------------------------------------------------------------------------------
-    // absoluteAnchor (FreeFloating) — DrawingLoader does not surface these.
+    // absoluteAnchor (FreeFloating)
     //--------------------------------------------------------------------------------
 
     [Fact]
-    public void LoadShouldNotExtractAbsoluteAnchorFreeFloatingImage()
+    public void LoadShouldExtractAbsoluteAnchorFreeFloatingImage()
     {
         // Arrange
         using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
@@ -139,20 +137,26 @@ public sealed class DrawingLoaderTests
 
         // Act
         var images = LoadDrawings(stream);
+        var image = Assert.Single(images);
 
         // Assert
-        Assert.Empty(images);
+        Assert.Equal("Floater", image.Name);
+        Assert.Empty(image.FromCellAddress);
+        Assert.Null(image.ToCellAddress);
+        Assert.Equal(ReportDrawingPlacement.Absolute, image.Placement);
+        Assert.Equal(15d, image.Offset.X, 3);
+        Assert.Equal(22.5d, image.Offset.Y, 3);
+        Assert.Equal(37.5d, image.WidthPoint, 3);
+        Assert.Equal(22.5d, image.HeightPoint, 3);
     }
 
     //--------------------------------------------------------------------------------
     // Helpers
     //--------------------------------------------------------------------------------
 
-    private static ReportImage[] LoadDrawings(Stream stream)
+    private static IReadOnlyList<ReportImage> LoadDrawings(Stream stream)
     {
         stream.Position = 0;
-        using var doc = SpreadsheetDocument.Open(stream, isEditable: false);
-        var wsPart = doc.WorkbookPart!.WorksheetParts.First();
-        return [.. DrawingLoader.Load(wsPart)];
+        return OpenXmlLoader.Load(stream).Sheets[0].Images;
     }
 }

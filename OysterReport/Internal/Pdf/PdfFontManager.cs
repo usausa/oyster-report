@@ -5,15 +5,16 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-internal sealed class PdfFontManager(PdfDocumentWriter writer, IReportFontResolver? resolver, FontLocator locator)
+internal sealed class PdfFontManager(IReportFontResolver? resolver, FontLocator locator)
 {
     private static readonly ConditionalWeakTable<byte[], ConcurrentDictionary<int, TrueTypeFont>> ParsedFaces = [];
 
-    private readonly Dictionary<string, PdfEmbeddedFont?> fontsByKey = [with(StringComparer.OrdinalIgnoreCase)];
-    private readonly Dictionary<string, PdfEmbeddedFont> resolverFaces = [with(StringComparer.OrdinalIgnoreCase)];
-    private readonly Dictionary<string, PdfEmbeddedFont> resolverFacesByName = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<FontFaceEntry, TrueTypeFont> systemFaces = [];
+    private readonly Dictionary<string, TrueTypeFont> resolverFaces = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<string, TrueTypeFont> resolverFacesByName = [with(StringComparer.OrdinalIgnoreCase)];
 
     private readonly Dictionary<ReportFont, PdfFont> resolvedFonts = [with(ReferenceEqualityComparer.Instance)];
+    private readonly Dictionary<(ReportFont Font, int ScalePercent), CellFont> cellFonts = [];
 
     public PdfFont Resolve(ReportFont font, double defaultSize)
     {
@@ -31,13 +32,26 @@ internal sealed class PdfFontManager(PdfDocumentWriter writer, IReportFontResolv
         return resolved;
     }
 
+    public CellFont ResolveCellFont(ReportFont font, double defaultSize, int scalePercent)
+    {
+        if (!cellFonts.TryGetValue((font, scalePercent), out var cellFont))
+        {
+            cellFont = new CellFont(font, ResolveCore(font, defaultSize), FindDesign(font), scalePercent);
+            cellFonts[(font, scalePercent)] = cellFont;
+        }
+
+        return cellFont;
+    }
+
+    public FontDesign? FindDesign(ReportFont font) => FontMetricsHelper.FindDesign(font.Name, font.Bold, locator);
+
     private PdfFont ResolveCore(ReportFont font, double defaultSize)
     {
         var size = font.Size <= 0 ? defaultSize : font.Size;
         var nameToUse = font.Name;
         var simulateBold = false;
         var simulateItalic = false;
-        PdfEmbeddedFont? face = null;
+        TrueTypeFont? face = null;
 
         var resolved = resolver?.ResolveTypeface(font.Name, font.Bold, font.Italic);
         if ((resolved is not null) && !String.IsNullOrWhiteSpace(resolved.FaceName))
@@ -80,7 +94,7 @@ internal sealed class PdfFontManager(PdfDocumentWriter writer, IReportFontResolv
         ParsedFaces.GetValue(bytes, static _ => new ConcurrentDictionary<int, TrueTypeFont>())
             .GetOrAdd(faceIndex, index => TrueTypeFont.Load(bytes, index));
 
-    private PdfEmbeddedFont? GetResolverFace(string faceName, int? faceIndex)
+    private TrueTypeFont? GetResolverFace(string faceName, int? faceIndex)
     {
         var key = faceIndex is null ? faceName : String.Create(CultureInfo.InvariantCulture, $"{faceName}\0{faceIndex}");
         if (resolverFaces.TryGetValue(key, out var cached))
@@ -99,13 +113,13 @@ internal sealed class PdfFontManager(PdfDocumentWriter writer, IReportFontResolv
 
         // Collections: explicit index, else the face named FaceName, else the first face
         var index = faceIndex ?? TrueTypeFont.FindFaceIndex(bytes, faceName) ?? 0;
-        var face = writer.AddFont(Parse(bytes, index));
+        var face = Parse(bytes, index);
         resolverFaces[key] = face;
         resolverFacesByName.TryAdd(faceName, face);
         return face;
     }
 
-    private PdfEmbeddedFont? GetSystemFace(string family, bool bold, bool italic, out bool simulateBold, out bool simulateItalic)
+    private TrueTypeFont? GetSystemFace(string family, bool bold, bool italic, out bool simulateBold, out bool simulateItalic)
     {
         simulateBold = false;
         simulateItalic = false;
@@ -119,22 +133,21 @@ internal sealed class PdfFontManager(PdfDocumentWriter writer, IReportFontResolv
             return null;
         }
 
-        var key = String.Create(CultureInfo.InvariantCulture, $"{entry.Path}|{entry.FaceIndex}");
-        if (!fontsByKey.TryGetValue(key, out var face))
+        if (!systemFaces.TryGetValue(entry, out var face))
         {
-            face = writer.AddFont(Parse(SystemFontCatalog.LoadFile(entry), entry.FaceIndex));
-            fontsByKey[key] = face;
+            face = Parse(SystemFontCatalog.LoadFile(entry), entry.FaceIndex);
+            systemFaces[entry] = face;
         }
 
         return face;
     }
 }
 
-internal sealed class PdfFont(PdfEmbeddedFont face, double size, bool simulateBold, bool simulateItalic)
+internal sealed class PdfFont(TrueTypeFont face, double size, bool simulateBold, bool simulateItalic)
 {
     public const double ItalicSkew = 0.34202014332566873;
 
-    public PdfEmbeddedFont Face { get; } = face;
+    public TrueTypeFont Face { get; } = face;
 
     public double Size { get; } = size;
 
@@ -142,34 +155,20 @@ internal sealed class PdfFont(PdfEmbeddedFont face, double size, bool simulateBo
 
     public bool SimulateItalic { get; } = simulateItalic;
 
-    private TrueTypeFont Font => Face.Font;
+    public double LineSpace => Face.CellSpace * Size / Face.UnitsPerEm;
 
-    public double LineSpace => Font.CellSpace * Size / Font.UnitsPerEm;
+    public double CellAscent => LineSpace * Face.CellAscent / Face.CellSpace;
 
-    public double CellAscent => LineSpace * Font.CellAscent / Font.CellSpace;
-
-    public double CellDescent => LineSpace * Font.CellDescent / Font.CellSpace;
-
-    public int UnitsPerEm => Font.UnitsPerEm;
-
-    public int Ascent => Font.CellAscent;
-
-    public int UnderlinePosition => Font.UnderlinePosition;
-
-    public int UnderlineThickness => Font.UnderlineThickness;
-
-    public int StrikeoutPosition => Font.StrikeoutPosition;
-
-    public int StrikeoutThickness => Font.StrikeoutSize;
+    public double CellDescent => LineSpace * Face.CellDescent / Face.CellSpace;
 
     public double MeasureWidth(string text)
     {
         var width = 0;
         foreach (var rune in text.EnumerateRunes())
         {
-            width += Font.GetAdvanceWidth(Font.GetGlyphId(rune.Value));
+            width += Face.GetAdvanceWidth(Face.GetGlyphId(rune.Value));
         }
 
-        return width * Size / Font.UnitsPerEm;
+        return width * Size / Face.UnitsPerEm;
     }
 }

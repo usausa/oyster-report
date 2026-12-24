@@ -1,6 +1,6 @@
 namespace OysterReport.Internal;
 
-internal enum CellValueKind
+internal enum CellValueKind : byte
 {
     Blank = 0,
     Boolean,
@@ -29,6 +29,15 @@ internal enum BorderLineStyle
     Thin
 }
 
+internal enum UnderlineStyle
+{
+    None = 0,
+    Single,
+    Double,
+    SingleAccounting,
+    DoubleAccounting
+}
+
 internal enum HorizontalAlignment
 {
     General = 0,
@@ -50,11 +59,26 @@ internal enum VerticalAlignment
     Distributed
 }
 
+internal enum TextDirection
+{
+    Horizontal = 0,
+    Up,
+    Down,
+    Stacked
+}
+
 internal enum PageOrientation
 {
     Default = 0,
     Portrait,
     Landscape
+}
+
+internal enum ReportDrawingPlacement
+{
+    TwoCell = 0,
+    OneCell,
+    Absolute
 }
 
 internal enum FillPattern

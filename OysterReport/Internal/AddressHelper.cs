@@ -5,6 +5,10 @@ using System.Runtime.CompilerServices;
 
 internal static class AddressHelper
 {
+    public const int MaxRow = 1_048_576;
+
+    public const int MaxColumn = 16_384;
+
     private const string Digits2 =
         "00010203040506070809101112131415161718192021222324252627282930313233343536373839" +
         "40414243444546474849505152535455565758596061626364656667686970717273747576777879" +

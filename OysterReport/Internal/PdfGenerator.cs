@@ -10,7 +10,15 @@ internal static class PdfGenerator
 {
     private const double BoldSimulationOffset = 0.35d;
 
-    private const int MissingGlyphListLimit = 20;
+    private const int WarningListLimit = 20;
+
+    private const string PaperSizeSettingName = "paperSize";
+
+    private const double HeaderFooterLinePadding = 0.96d;
+
+    private const double HeaderFooterBottomPadding = 0.78d;
+
+    private const double HeaderFooterSingleLineOffset = 0.96d;
 
     //--------------------------------------------------------------------------------
     // Write
@@ -30,29 +38,65 @@ internal static class PdfGenerator
             writer.CreationDate = now;
         }
 
-        var fonts = new PdfFontManager(writer, context.FontResolver, FontLocator.Create(options));
+        var fonts = context.Fonts ?? new PdfFontManager(context.FontResolver, FontLocator.Create(options));
         var images = new PdfImageCache();
+        using var pageCells = new PooledList<PdfCellRenderInfo>();
+        var pageImages = new List<PdfImageRenderInfo>();
+        var borderLines = new Dictionary<LineKey, (ReportLine Line, ReportBorder Border)>();
+        var borderJunctions = new Dictionary<PointKey, Junction>();
 
         for (var sheetIndex = 0; sheetIndex < context.SheetPlans.Count; sheetIndex++)
         {
             var sheetPlan = context.SheetPlans[sheetIndex];
             var sourceSheet = context.Workbook.Sheets[sheetIndex];
-            var missingGlyphs = new Dictionary<PdfEmbeddedFont, SortedSet<int>>();
+            var composer = sheetPlan.Layout is { TextStyles: { } textStyles } layout ? new PdfPageComposer(sourceSheet, layout, textStyles, options) : null;
+            var missingGlyphs = new Dictionary<TrueTypeFont, SortedSet<int>>();
+            var clippedTexts = options.OnRenderWarning is null ? null : new Dictionary<ReportCell, (CellText Text, TextBox Frame)>();
             foreach (var pagePlan in sheetPlan.Pages)
             {
+                composer?.Compose(pagePlan.Page, pageCells, pageImages);
+
                 var page = writer.BeginPage(pagePlan.PageBounds.Width, pagePlan.PageBounds.Height);
                 page.FillRect(PdfColor.White, pagePlan.PageBounds.X, pagePlan.PageBounds.Y, pagePlan.PageBounds.Width, pagePlan.PageBounds.Height);
-                DrawCells(page, fonts, missingGlyphs, pagePlan.Cells, context);
 
-                DrawImages(page, writer, images, sheetPlan.SheetName, sheetPlan.Images.Where(static x => x.InCell), options);
-                DrawBorders(page, sourceSheet, pagePlan.Cells, options);
-                DrawImages(page, writer, images, sheetPlan.SheetName, sheetPlan.Images.Where(static x => !x.InCell), options);
+                var isScaled = !pagePlan.Scale.Equals(1d);
+                if (isScaled)
+                {
+                    page.Save();
+                    page.Scale(pagePlan.Scale);
+                }
+
+                DrawCells(page, missingGlyphs, pageCells.Items, pagePlan.PointsPerDot);
+
+                DrawImages(page, writer, images, sheetPlan.SheetName, pageImages.Where(static x => x.InCell), options);
+                DrawBorders(page, sourceSheet, pageCells.Items, borderLines, borderJunctions, options);
+                DrawImages(page, writer, images, sheetPlan.SheetName, pageImages.Where(static x => !x.InCell), options);
+                if (isScaled)
+                {
+                    page.Restore();
+                }
+
                 var fields = new HeaderFooterFields(pagePlan.PageNumber, pagePlan.TotalPages, sheetPlan.SheetName, sheetPlan.FileName, now, culture);
                 DrawHeaderFooter(page, fonts, missingGlyphs, pagePlan.HeaderFooter, fields, options);
                 writer.EndPage(page);
+
+                if (clippedTexts is not null)
+                {
+                    CollectClippedTexts(pageCells.Items, clippedTexts);
+                }
             }
 
             ReportMissingGlyphs(sheetPlan.SheetName, missingGlyphs, options);
+            if ((composer is not null) && (clippedTexts is not null))
+            {
+                ReportClippedTexts(sheetPlan, composer, pageCells, pageImages, clippedTexts, options);
+                ReportUnsupportedDrawings(sheetPlan.SheetName, composer.CollectUnsupportedDrawings(), options);
+            }
+
+            if (sheetPlan.Pages.Count > 0)
+            {
+                ReportUnsupportedSettings(sourceSheet, options);
+            }
         }
 
         writer.Close();
@@ -63,41 +107,125 @@ internal static class PdfGenerator
     // Warnings
     //--------------------------------------------------------------------------------
 
-    private static void CollectMissingGlyphs(PdfFont font, string text, Dictionary<PdfEmbeddedFont, SortedSet<int>> missingGlyphs)
+    private static void CollectMissingGlyphs(TrueTypeFont face, string text, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs)
     {
         foreach (var rune in text.EnumerateRunes())
         {
-            if ((rune.Value < 0x20) || font.Face.Font.HasGlyph(rune.Value))
+            if (CellFont.IsInvisible(rune.Value) || face.HasGlyph(rune.Value))
             {
                 continue;
             }
 
-            if (!missingGlyphs.TryGetValue(font.Face, out var codePoints))
+            if (!missingGlyphs.TryGetValue(face, out var codePoints))
             {
                 codePoints = [];
-                missingGlyphs[font.Face] = codePoints;
+                missingGlyphs[face] = codePoints;
             }
 
             codePoints.Add(rune.Value);
         }
     }
 
-    private static void ReportMissingGlyphs(string sheetName, Dictionary<PdfEmbeddedFont, SortedSet<int>> missingGlyphs, ReportRenderOption renderOption)
+    private static void ReportMissingGlyphs(string sheetName, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs, ReportRenderOption renderOption)
     {
         foreach (var (face, codePoints) in missingGlyphs)
         {
-            var name = face.Font.PostScriptName;
-            var characters = String.Concat(codePoints.Take(MissingGlyphListLimit).Select(Char.ConvertFromUtf32));
-            var more = codePoints.Count > MissingGlyphListLimit ? String.Create(CultureInfo.InvariantCulture, $" (+{codePoints.Count - MissingGlyphListLimit})") : string.Empty;
+            var name = face.PostScriptName;
+            var characters = String.Concat(codePoints.Take(WarningListLimit).Select(Char.ConvertFromUtf32));
             renderOption.OnRenderWarning?.Invoke(new ReportRenderWarning
             {
                 Kind = ReportRenderWarningKind.MissingGlyph,
                 SheetName = sheetName,
                 Source = name,
-                Message = $"Glyphs not found in font. font=[{name}], characters=[{characters}]{more}"
+                Message = $"Glyphs not found in font. font=[{name}], characters=[{characters}]{FormatOmittedCount(codePoints.Count)}"
             });
         }
     }
+
+    private static string FormatOmittedCount(int count) =>
+        count > WarningListLimit ? String.Create(CultureInfo.InvariantCulture, $" (+{count - WarningListLimit})") : string.Empty;
+
+    private static void CollectClippedTexts(ReadOnlySpan<PdfCellRenderInfo> cells, Dictionary<ReportCell, (CellText Text, TextBox Frame)> clippedTexts)
+    {
+        foreach (ref readonly var renderCell in cells)
+        {
+            if ((renderCell.Text is { } text) && renderCell.Cell.Value.IsAssigned && IsClipped(renderCell))
+            {
+                var frame = renderCell.TextClip ?? TextBox.Unbounded;
+                clippedTexts[renderCell.Cell] = (text, clippedTexts.TryGetValue(renderCell.Cell, out var other) ? other.Frame.Union(frame) : frame);
+            }
+        }
+    }
+
+    private static bool IsClipped(in PdfCellRenderInfo renderCell) => (renderCell.TextClip is not null) || (renderCell.Text is { HasHiddenLine: true });
+
+    private static void ReportClippedTexts(PdfRenderSheetPlan sheetPlan, PdfPageComposer composer, PooledList<PdfCellRenderInfo> pageCells, List<PdfImageRenderInfo> pageImages, Dictionary<ReportCell, (CellText Text, TextBox Frame)> clippedTexts, ReportRenderOption renderOption)
+    {
+        var cells = clippedTexts.Where(static x => x.Value.Text.HasHiddenLine || x.Value.Text.HasHiddenInk(x.Value.Frame)).Select(static x => x.Key).ToHashSet();
+        if (cells.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var pagePlan in sheetPlan.Pages)
+        {
+            composer.Compose(pagePlan.Page, pageCells, pageImages);
+            foreach (ref readonly var renderCell in pageCells.Items)
+            {
+                if ((renderCell.Text is not null) && !IsClipped(renderCell))
+                {
+                    cells.Remove(renderCell.Cell);
+                }
+            }
+        }
+
+        foreach (var cell in cells)
+        {
+            renderOption.OnRenderWarning?.Invoke(new ReportRenderWarning
+            {
+                Kind = ReportRenderWarningKind.TextClipped,
+                SheetName = sheetPlan.SheetName,
+                Source = cell.Address,
+                Message = $"Cell text is clipped. cell=[{cell.Address}]"
+            });
+        }
+    }
+
+    private static void ReportUnsupportedDrawings(string sheetName, IReadOnlyList<string> names, ReportRenderOption renderOption)
+    {
+        if (names.Count > 0)
+        {
+            renderOption.OnRenderWarning?.Invoke(new ReportRenderWarning
+            {
+                Kind = ReportRenderWarningKind.UnsupportedDrawing,
+                SheetName = sheetName,
+                Message = String.Create(CultureInfo.InvariantCulture, $"Drawings are not rendered. count=[{names.Count}], names=[{String.Join(", ", names.Take(WarningListLimit))}]{FormatOmittedCount(names.Count)}")
+            });
+        }
+    }
+
+    private static void ReportUnsupportedSettings(ReportSheet sheet, ReportRenderOption renderOption)
+    {
+        var paperSize = sheet.PageSetup.PaperSize;
+        if (ReferenceEquals(renderOption.PageSizeResolver, PaperSizes.DefaultResolver) && !PaperSizes.IsSupported(paperSize))
+        {
+            ReportUnsupportedSetting(sheet.Name, PaperSizeSettingName, String.Create(CultureInfo.InvariantCulture, $"Paper size is not supported; A4 is used. paperSize=[{(int)paperSize}]"), renderOption);
+        }
+
+        foreach (var setting in sheet.UnsupportedSettings)
+        {
+            ReportUnsupportedSetting(sheet.Name, setting.Name, setting.Message, renderOption);
+        }
+    }
+
+    private static void ReportUnsupportedSetting(string sheetName, string settingName, string message, ReportRenderOption renderOption) =>
+        renderOption.OnRenderWarning?.Invoke(new ReportRenderWarning
+        {
+            Kind = ReportRenderWarningKind.UnsupportedPageSetup,
+            SheetName = sheetName,
+            Source = settingName,
+            Message = message
+        });
 
     private static void ReportEmbeddingRestrictions(IEnumerable<PdfEmbeddedFont> fonts, ReportRenderOption renderOption)
     {
@@ -131,11 +259,11 @@ internal static class PdfGenerator
     // Cell
     //--------------------------------------------------------------------------------
 
-    private static void DrawCells(PdfPageCanvas page, PdfFontManager fonts, Dictionary<PdfEmbeddedFont, SortedSet<int>> missingGlyphs, IReadOnlyList<PdfCellRenderInfo> cells, ReportRenderContext context)
+    private static void DrawCells(PdfPageCanvas page, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs, ReadOnlySpan<PdfCellRenderInfo> cells, double pointsPerDot)
     {
         // Backgrounds are batched by color (one path per color)
         var backgroundGroups = new Dictionary<string, List<ReportRect>>(StringComparer.Ordinal);
-        foreach (var renderCell in cells)
+        foreach (ref readonly var renderCell in cells)
         {
             var colorHex = renderCell.BackgroundColorHex;
             if (IsTransparentColor(colorHex))
@@ -157,143 +285,102 @@ internal static class PdfGenerator
             page.FillRects(ToColor(colorHex), CollectionsMarshal.AsSpan(rects));
         }
 
-        foreach (var renderCell in cells)
+        foreach (ref readonly var renderCell in cells)
         {
-            var sourceCell = renderCell.Cell;
-            if (!renderCell.IsMergedOwner && (sourceCell.Merge is not null))
+            if (renderCell.Text is not { } text)
             {
                 continue;
             }
 
-            if (String.IsNullOrEmpty(sourceCell.DisplayText))
+            if (text.HasMissingGlyph)
             {
-                continue;
+                CollectMissingGlyphs(text.Font.Face, text.Text, missingGlyphs);
             }
 
-            var font = fonts.Resolve(sourceCell.Style.Font, context.RenderingOptions.DefaultCellFontSize);
-            CollectMissingGlyphs(font, sourceCell.DisplayText, missingGlyphs);
-            var textColor = sourceCell.Value.TextColor;
-            var fontColor = textColor == default ? ToColor(sourceCell.Style.Font.ColorHex) : new PdfColor(textColor.A, textColor.R, textColor.G, textColor.B);
-            var content = renderCell.ContentBounds;
-            var text = renderCell.TextBounds;
+            DrawCellText(page, renderCell, text, pointsPerDot);
+        }
+    }
 
+    private static void DrawCellText(PdfPageCanvas page, in PdfCellRenderInfo renderCell, CellText text, double pointsPerDot)
+    {
+        var font = text.Font;
+        var textColor = renderCell.Cell.Value.TextColor;
+        var color = textColor == default ? font.Color : new PdfColor(textColor.A, textColor.R, textColor.G, textColor.B);
+        if (renderCell.TextClip is { } clip)
+        {
+            var bounds = ToPoints(clip, renderCell, pointsPerDot);
             page.Save();
-            page.ClipRect(text.X, text.Y, Math.Max(0, text.Width), Math.Max(0, text.Height));
-            DrawCellText(page, sourceCell.DisplayText, font, fontColor, content.X, content.Y, Math.Max(0, content.Width), Math.Max(0, content.Height), sourceCell);
-            DrawTextDecorations(page, font, fontColor, content.X, content.Y, Math.Max(0, content.Width), Math.Max(0, content.Height), sourceCell.DisplayText, sourceCell, context.RenderingOptions);
+            page.ClipRect(bounds.X, bounds.Y, Math.Max(0d, bounds.Width), Math.Max(0d, bounds.Height));
+        }
+
+        var style = new PdfTextStyle(font.Face, font.PixelSize * pointsPerDot, color, font.SimulateItalic ? PdfFont.ItalicSkew : 0d);
+        foreach (ref readonly var run in text.Runs)
+        {
+            if ((run.Length == 0) || ((renderCell.TextClip is { } frame) && !frame.Intersects(text.GetBounds(run))))
+            {
+                continue;
+            }
+
+            var direction = text.GetDirection(run);
+            var widthScale = direction is TextDirection.Up or TextDirection.Down ? 1d : font.WidthScale;
+            style = style with { Direction = direction, CharacterSpacing = run.Spacing * pointsPerDot / widthScale, WidthScale = widthScale };
+            var characters = text.Text.AsSpan(run.Start, run.Length);
+            var x = (renderCell.TextLeft + run.X) * pointsPerDot;
+            var y = (renderCell.TextTop + run.Y) * pointsPerDot;
+            page.ShowText(style, x, y, characters);
+            if (font.SimulateBold)
+            {
+                page.ShowText(style, x + BoldSimulationOffset, y, characters);
+            }
+        }
+
+        foreach (var rule in text.Rules)
+        {
+            var bounds = ToPoints(rule, renderCell, pointsPerDot);
+            page.FillRect(color, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+        }
+
+        if (renderCell.TextClip is not null)
+        {
             page.Restore();
         }
     }
 
-    private static void DrawCellText(PdfPageCanvas page, string text, PdfFont font, PdfColor color, double x, double y, double width, double height, ReportCell sourceCell)
-    {
-        var drawCount = font.SimulateBold ? 2 : 1;
-        for (var pass = 0; pass < drawCount; pass++)
+    private static ReportRect ToPoints(TextBox box, in PdfCellRenderInfo renderCell, double pointsPerDot) =>
+        new()
         {
-            var passX = pass == 0 ? x : x + BoldSimulationOffset;
-            if (sourceCell.Style.WrapText || text.Contains('\n', StringComparison.Ordinal))
-            {
-                PdfTextLayout.DrawWrapped(page, text, font, color, passX, y, width, height, ResolveParagraphAlignment(sourceCell));
-                continue;
-            }
-
-            var (horizontal, vertical) = ResolveStringFormat(sourceCell);
-            PdfTextLayout.DrawString(page, text, font, color, passX, y, width, height, horizontal, vertical);
-        }
-    }
-
-    private static void DrawTextDecorations(PdfPageCanvas page, PdfFont font, PdfColor color, double x, double y, double width, double height, string text, ReportCell sourceCell, ReportRenderOption renderOption)
-    {
-        if (sourceCell.Style.Font is { Underline: false, Strikeout: false })
-        {
-            return;
-        }
-
-        if ((width <= 0) || (height <= 0))
-        {
-            return;
-        }
-
-        var isWrap = sourceCell.Style.WrapText || text.Contains('\n', StringComparison.Ordinal);
-        var scale = font.Size / font.UnitsPerEm;
-        var ascentPt = font.Ascent * scale;
-
-        double verticalOffset = 0;
-        if (!isWrap)
-        {
-            var lineHeight = font.LineSpace;
-            verticalOffset = sourceCell.Style.Alignment.Vertical switch
-            {
-                VerticalAlignment.Center => Math.Max(0, (height - lineHeight) / 2),
-                VerticalAlignment.Bottom => Math.Max(0, height - lineHeight),
-                _ => 0
-            };
-        }
-
-        var textTopY = y + verticalOffset;
-        double decorationWidth;
-        double decorationX;
-        if (isWrap)
-        {
-            decorationWidth = width;
-            decorationX = x;
-        }
-        else
-        {
-            decorationWidth = font.MeasureWidth(text);
-            decorationX = ResolveHorizontalAlignment(sourceCell) switch
-            {
-                HorizontalAlignment.Center => x + ((width - decorationWidth) / 2),
-                HorizontalAlignment.Right => x + width - decorationWidth,
-                _ => x
-            };
-        }
-
-        if (decorationWidth <= 0)
-        {
-            return;
-        }
-
-        if (sourceCell.Style.Font.Underline)
-        {
-            var thickness = Math.Max(renderOption.UnderlineWidth, Math.Abs(font.UnderlineThickness * scale));
-            var lineY = textTopY + ascentPt - (font.UnderlinePosition * scale);
-            DrawSolidBorder(page, color, thickness, new ReportLine { X1 = decorationX, Y1 = lineY, X2 = decorationX + decorationWidth, Y2 = lineY });
-        }
-
-        if (sourceCell.Style.Font.Strikeout)
-        {
-            var thickness = Math.Max(renderOption.StrikeoutWidth, Math.Abs(font.StrikeoutThickness * scale));
-            var lineY = textTopY + ascentPt - (font.StrikeoutPosition * scale);
-            DrawSolidBorder(page, color, thickness, new ReportLine { X1 = decorationX, Y1 = lineY, X2 = decorationX + decorationWidth, Y2 = lineY });
-        }
-    }
+            X = (renderCell.TextLeft + box.Left) * pointsPerDot,
+            Y = (renderCell.TextTop + box.Top) * pointsPerDot,
+            Width = (box.Right - box.Left) * pointsPerDot,
+            Height = (box.Bottom - box.Top) * pointsPerDot
+        };
 
     //--------------------------------------------------------------------------------
     // Border
     //--------------------------------------------------------------------------------
 
-    private static void DrawBorders(PdfPageCanvas page, ReportSheet sourceSheet, IReadOnlyList<PdfCellRenderInfo> cells, ReportRenderOption renderOption)
+    private static void DrawBorders(PdfPageCanvas page, ReportSheet sourceSheet, ReadOnlySpan<PdfCellRenderInfo> cells, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, Dictionary<PointKey, Junction> junctions, ReportRenderOption renderOption)
     {
-        var collectedLines = new Dictionary<LineKey, (ReportLine Line, ReportBorder Border)>(EstimateBorderSegments(cells));
+        collectedLines.Clear();
+        collectedLines.EnsureCapacity(EstimateBorderSegments(cells));
 
-        foreach (var renderCell in cells)
+        foreach (ref readonly var renderCell in cells)
         {
-            var sourceCell = renderCell.Cell;
-            if ((sourceCell.Merge is not null) && !renderCell.IsMergedOwner)
+            if (renderCell.IsOverflowText)
             {
                 continue;
             }
 
+            var sourceCell = renderCell.Cell;
             var borders = sourceCell.Merge is null ? sourceCell.Style.Borders : ResolveMergedBorders(sourceSheet, sourceCell);
             var b = renderCell.OuterBounds;
-            CollectBorderSide(borders.Top, new ReportLine { X1 = b.X, Y1 = b.Y, X2 = b.Right, Y2 = b.Y }, collectedLines);
-            CollectBorderSide(borders.Right, new ReportLine { X1 = b.Right, Y1 = b.Y, X2 = b.Right, Y2 = b.Bottom }, collectedLines);
-            CollectBorderSide(borders.Bottom, new ReportLine { X1 = b.Right, Y1 = b.Bottom, X2 = b.X, Y2 = b.Bottom }, collectedLines);
-            CollectBorderSide(borders.Left, new ReportLine { X1 = b.X, Y1 = b.Bottom, X2 = b.X, Y2 = b.Y }, collectedLines);
+            CollectBorderSide(borders.Top, renderCell.CutSides.HasFlag(PdfCellSides.Top), new ReportLine { X1 = b.X, Y1 = b.Y, X2 = b.Right, Y2 = b.Y }, collectedLines);
+            CollectBorderSide(borders.Right, renderCell.CutSides.HasFlag(PdfCellSides.Right), new ReportLine { X1 = b.Right, Y1 = b.Y, X2 = b.Right, Y2 = b.Bottom }, collectedLines);
+            CollectBorderSide(borders.Bottom, renderCell.CutSides.HasFlag(PdfCellSides.Bottom), new ReportLine { X1 = b.Right, Y1 = b.Bottom, X2 = b.X, Y2 = b.Bottom }, collectedLines);
+            CollectBorderSide(borders.Left, renderCell.CutSides.HasFlag(PdfCellSides.Left), new ReportLine { X1 = b.X, Y1 = b.Bottom, X2 = b.X, Y2 = b.Y }, collectedLines);
         }
 
-        var junctions = CollectJunctions(collectedLines, renderOption);
+        CollectJunctions(junctions, collectedLines, renderOption);
 
         // Stable by priority (same order as a stable sort of the insertion order)
         for (var priority = MinBorderPriority; priority <= MaxBorderPriority; priority++)
@@ -308,10 +395,10 @@ internal static class PdfGenerator
         }
     }
 
-    private static int EstimateBorderSegments(IEnumerable<PdfCellRenderInfo> cells)
+    private static int EstimateBorderSegments(ReadOnlySpan<PdfCellRenderInfo> cells)
     {
         var sides = 0;
-        foreach (var renderCell in cells)
+        foreach (ref readonly var renderCell in cells)
         {
             var borders = renderCell.Cell.Style.Borders;
             sides += (borders.Top.Style != BorderLineStyle.None ? 1 : 0) +
@@ -323,9 +410,9 @@ internal static class PdfGenerator
         return sides / 2;
     }
 
-    private static void CollectBorderSide(ReportBorder border, ReportLine line, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines)
+    private static void CollectBorderSide(ReportBorder border, bool isCut, ReportLine line, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines)
     {
-        if (border.Style == BorderLineStyle.None)
+        if (isCut || (border.Style == BorderLineStyle.None))
         {
             return;
         }
@@ -339,9 +426,10 @@ internal static class PdfGenerator
         entry = (line, border);
     }
 
-    private static Dictionary<PointKey, Junction> CollectJunctions(Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, ReportRenderOption renderOption)
+    private static void CollectJunctions(Dictionary<PointKey, Junction> junctions, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, ReportRenderOption renderOption)
     {
-        var junctions = new Dictionary<PointKey, Junction>(collectedLines.Count);
+        junctions.Clear();
+        junctions.EnsureCapacity(collectedLines.Count);
         foreach (var (line, border) in collectedLines.Values)
         {
             var arm = new BorderArm(GetBorderPriority(border.Style), ResolveBorderShape(border.Style, renderOption));
@@ -356,8 +444,6 @@ internal static class PdfGenerator
                 SetArm(ref GetJunction(junctions, line.X1, Math.Max(line.Y1, line.Y2)).Up, arm);
             }
         }
-
-        return junctions;
     }
 
     private static ref Junction GetJunction(Dictionary<PointKey, Junction> junctions, double x, double y) =>
@@ -482,7 +568,17 @@ internal static class PdfGenerator
                 }
 
                 var bounds = ResolveImageBounds(image, pdfImage.Width, pdfImage.Height);
-                page.DrawImage(pdfImage.Id, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+                if (image.ClipBounds is { } clip)
+                {
+                    page.Save();
+                    page.ClipRect(clip.X, clip.Y, clip.Width, clip.Height);
+                    page.DrawImage(pdfImage.Id, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+                    page.Restore();
+                }
+                else
+                {
+                    page.DrawImage(pdfImage.Id, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+                }
             }
             catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or NotSupportedException or InvalidDataException)
             {
@@ -534,13 +630,13 @@ internal static class PdfGenerator
     // Header / Footer
     //--------------------------------------------------------------------------------
 
-    private static void DrawHeaderFooter(PdfPageCanvas page, PdfFontManager fonts, Dictionary<PdfEmbeddedFont, SortedSet<int>> missingGlyphs, PdfHeaderFooterRenderInfo headerFooter, HeaderFooterFields fields, ReportRenderOption renderOption)
+    private static void DrawHeaderFooter(PdfPageCanvas page, PdfFontManager fonts, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs, PdfHeaderFooterRenderInfo headerFooter, HeaderFooterFields fields, ReportRenderOption renderOption)
     {
         var headerSections = ResolveHeaderFooterSections(headerFooter.HeaderText, fields);
         var footerSections = ResolveHeaderFooterSections(headerFooter.FooterText, fields);
 
         // Resolved even when there is nothing to draw, so a missing fallback font is reported as before
-        var font = CreateFallbackFont(fonts, renderOption.HeaderFooterFontSize, renderOption.HeaderFooterFallbackFonts);
+        var font = CreateFallbackFont(fonts, renderOption.HeaderFooterFontSize * headerFooter.Scale, renderOption.HeaderFooterFallbackFonts);
         if (headerSections.IsEmpty && footerSections.IsEmpty)
         {
             return;
@@ -548,28 +644,37 @@ internal static class PdfGenerator
 
         foreach (var sections in new[] { headerSections, footerSections })
         {
-            CollectMissingGlyphs(font, sections.Left + sections.Center + sections.Right, missingGlyphs);
+            CollectMissingGlyphs(font.Face, sections.Left + sections.Center + sections.Right, missingGlyphs);
         }
 
-        DrawHeaderFooterSections(page, headerSections, headerFooter.HeaderBounds, font);
-        DrawHeaderFooterSections(page, footerSections, headerFooter.FooterBounds, font);
+        DrawHeaderFooterSections(page, headerSections, headerFooter, false, font);
+        DrawHeaderFooterSections(page, footerSections, headerFooter, true, font);
     }
 
-    private static void DrawHeaderFooterSections(PdfPageCanvas page, HeaderFooterSections sections, ReportRect bounds, PdfFont font)
+    private static void DrawHeaderFooterSections(PdfPageCanvas page, HeaderFooterSections sections, PdfHeaderFooterRenderInfo headerFooter, bool isFooter, PdfFont font)
     {
-        if (!String.IsNullOrWhiteSpace(sections.Left))
+        DrawHeaderFooterText(page, sections.Left, headerFooter, isFooter, font, TextHorizontal.Near);
+        DrawHeaderFooterText(page, sections.Center, headerFooter, isFooter, font, TextHorizontal.Center);
+        DrawHeaderFooterText(page, sections.Right, headerFooter, isFooter, font, TextHorizontal.Far);
+    }
+
+    private static void DrawHeaderFooterText(PdfPageCanvas page, string text, PdfHeaderFooterRenderInfo headerFooter, bool isFooter, PdfFont font, TextHorizontal horizontal)
+    {
+        if (String.IsNullOrWhiteSpace(text))
         {
-            PdfTextLayout.DrawString(page, sections.Left, font, PdfColor.Black, bounds.X, bounds.Y, bounds.Width, bounds.Height, TextHorizontal.Near, TextVertical.Near);
+            return;
         }
 
-        if (!String.IsNullOrWhiteSpace(sections.Center))
+        var lines = text.Split('\n');
+        var lineHeight = font.LineSpace + (HeaderFooterLinePadding * headerFooter.Scale);
+        var edgeOffset = lines.Length == 1 ? HeaderFooterSingleLineOffset : 0d;
+        var top = isFooter
+            ? headerFooter.FooterBottom - edgeOffset - (HeaderFooterBottomPadding * headerFooter.Scale) - font.CellDescent - font.CellAscent - (lineHeight * (lines.Length - 1))
+            : headerFooter.HeaderTop + edgeOffset;
+        foreach (var line in lines)
         {
-            PdfTextLayout.DrawString(page, sections.Center, font, PdfColor.Black, bounds.X, bounds.Y, bounds.Width, bounds.Height, TextHorizontal.Center, TextVertical.Near);
-        }
-
-        if (!String.IsNullOrWhiteSpace(sections.Right))
-        {
-            PdfTextLayout.DrawString(page, sections.Right, font, PdfColor.Black, bounds.X, bounds.Y, bounds.Width, bounds.Height, TextHorizontal.Far, TextVertical.Near);
+            PdfTextLayout.DrawString(page, line, font, PdfColor.Black, headerFooter.Left, top, headerFooter.Width, lineHeight, horizontal, TextVertical.Near);
+            top += lineHeight;
         }
     }
 
@@ -665,14 +770,14 @@ internal static class PdfGenerator
             }
         }
 
-        return new HeaderFooterSections(left.ToString().Trim(), center.ToString().Trim(), right.ToString().Trim());
+        return new HeaderFooterSections(left.ToString(), center.ToString(), right.ToString());
     }
 
     //--------------------------------------------------------------------------------
     // Color / Style helpers
     //--------------------------------------------------------------------------------
 
-    private static PdfColor ToColor(string colorHex)
+    internal static PdfColor ToColor(string colorHex)
     {
         if (String.IsNullOrWhiteSpace(colorHex))
         {
@@ -724,44 +829,6 @@ internal static class PdfGenerator
     private static bool IsSolidBorder(BorderLineStyle style) =>
         style is BorderLineStyle.Hair or BorderLineStyle.Thin or BorderLineStyle.Medium or BorderLineStyle.Thick;
 
-    private static (TextHorizontal Horizontal, TextVertical Vertical) ResolveStringFormat(ReportCell cell) =>
-        (ResolveHorizontalAlignment(cell) switch
-        {
-            HorizontalAlignment.Center => TextHorizontal.Center,
-            HorizontalAlignment.Right => TextHorizontal.Far,
-            _ => TextHorizontal.Near
-        },
-        cell.Style.Alignment.Vertical switch
-        {
-            VerticalAlignment.Center => TextVertical.Center,
-            VerticalAlignment.Bottom => TextVertical.Far,
-            _ => TextVertical.Near
-        });
-
-    private static TextParagraph ResolveParagraphAlignment(ReportCell cell) =>
-        ResolveHorizontalAlignment(cell) switch
-        {
-            HorizontalAlignment.Center => TextParagraph.Center,
-            HorizontalAlignment.Right => TextParagraph.Right,
-            HorizontalAlignment.Justify => TextParagraph.Justify,
-            _ => TextParagraph.Left
-        };
-
-    private static HorizontalAlignment ResolveHorizontalAlignment(ReportCell cell)
-    {
-        if (cell.Style.Alignment.Horizontal != HorizontalAlignment.General)
-        {
-            return cell.Style.Alignment.Horizontal;
-        }
-
-        return cell.Value.Kind switch
-        {
-            CellValueKind.Number => HorizontalAlignment.Right,
-            CellValueKind.DateTime => HorizontalAlignment.Right,
-            _ => HorizontalAlignment.Left
-        };
-    }
-
     //--------------------------------------------------------------------------------
     // Merged borders
     //--------------------------------------------------------------------------------
@@ -789,7 +856,8 @@ internal static class PdfGenerator
 
         // Cells are in (row, column) order, so walking the range through the index yields the same sequence
         var result = new List<ReportCell>();
-        for (var row = range.StartRow; row <= range.EndRow; row++)
+        var lastRow = Math.Min(range.EndRow, sheet.Cells[^1].Row);
+        for (var row = range.StartRow; row <= lastRow; row++)
         {
             for (var column = range.StartColumn; column <= range.EndColumn; column++)
             {
@@ -882,7 +950,7 @@ internal static class PdfGenerator
     {
         public static HeaderFooterSections Empty { get; } = new(string.Empty, string.Empty, string.Empty);
 
-        public bool IsEmpty => Left.Length == 0 && Center.Length == 0 && Right.Length == 0;
+        public bool IsEmpty => String.IsNullOrWhiteSpace(Left) && String.IsNullOrWhiteSpace(Center) && String.IsNullOrWhiteSpace(Right);
     }
 
     private readonly record struct HeaderFooterFields(int PageNumber, int TotalPages, string SheetName, string FileName, DateTimeOffset Now, CultureInfo Culture);

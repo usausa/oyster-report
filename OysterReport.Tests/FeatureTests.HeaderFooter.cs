@@ -1,5 +1,7 @@
 namespace OysterReport.Tests;
 
+using DocumentFormat.OpenXml.Packaging;
+
 public sealed partial class FeatureTests
 {
     [Fact]
@@ -143,9 +145,9 @@ public sealed partial class FeatureTests
     }
 
     [Fact]
-    public void HeaderFooterShouldChooseOddEvenHeaderByPageNumber()
+    public void HeaderFooterShouldChooseOddEvenHeaderByPagePosition()
     {
-        // Arrange: the first page is number 2, so it takes the even page header
+        // Arrange: the first page is number 2, but it still takes the odd page header
         using var stream = CreateHeaderFooterTemplate(
             static x =>
             {
@@ -157,11 +159,11 @@ public sealed partial class FeatureTests
         CopyTemplatePages(workbook, 2);
 
         // Act
-        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(HeaderFooterShouldChooseOddEvenHeaderByPageNumber), workbook);
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(HeaderFooterShouldChooseOddEvenHeaderByPagePosition), workbook);
 
         // Assert
-        Assert.Contains("EvenPage", TestHelper.GetPageText(pdfBytes, 1), StringComparison.Ordinal);
-        Assert.Contains("OddPage", TestHelper.GetPageText(pdfBytes, 2), StringComparison.Ordinal);
+        Assert.Contains("OddPage", TestHelper.GetPageText(pdfBytes, 1), StringComparison.Ordinal);
+        Assert.Contains("EvenPage", TestHelper.GetPageText(pdfBytes, 2), StringComparison.Ordinal);
     }
 
     //--------------------------------------------------------------------------------
@@ -313,6 +315,144 @@ public sealed partial class FeatureTests
         // Assert
         Assert.Equal(1, count);
         Assert.Contains("R&D 1", TestHelper.GetPageText(pdfBytes, 1), StringComparison.Ordinal);
+    }
+
+    //--------------------------------------------------------------------------------
+    // Position
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(100u, null, 9d, "44.28 55.56 66.72 45.24", "780.84 792.12 803.28 802.20")]
+    [InlineData(50u, false, 9d, "44.28 55.56 66.72 45.24", "780.84 792.12 803.28 802.20")]
+    [InlineData(50u, null, 4.5d, "40.20 45.84 51.48 41.16", "793.32 798.96 804.60 803.04")]
+    public void HeaderFooterShouldPlaceLinesAsPrintedByExcel(uint scale, bool? scaleWithDocument, double expectedSize, string expectedHeader, string expectedFooter)
+    {
+        // Arrange: the margins are 36 points; three lines on the left and a single line on the right
+        using var stream = CreatePagingHeaderFooter(
+            "&La_x000A_b_x000A_d&Re",
+            "&Lf_x000A_g_x000A_h&Ri",
+            document =>
+            {
+                GetPageSetup(document).Scale = scale;
+                TestWorkbookFactory.GetWorksheet(document).GetFirstChild<HeaderFooter>()!.ScaleWithDoc = scaleWithDocument is { } value ? new DocumentFormat.OpenXml.BooleanValue(value) : null;
+            });
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(HeaderFooterShouldPlaceLinesAsPrintedByExcel)}_{scale}_{scaleWithDocument}", stream);
+
+        // Assert
+        AssertBaselines(expectedHeader, pdfBytes, "abde");
+        AssertBaselines(expectedFooter, pdfBytes, "fghi");
+        Assert.Equal(expectedSize, TestHelper.GetLetters(pdfBytes, 1).Single(static x => x.Value == "a").PointSize, 2);
+    }
+
+    [Theory]
+    [InlineData("&La_x000D_b", "44.28 55.56")]
+    [InlineData("&La_x000D__x000A_b", "44.28 66.72")]
+    [InlineData("&La_x000a__x000a_b", "44.28 66.72")]
+    [InlineData("&L_x000A_a_x000A_b", "55.56 66.72")]
+    public void HeaderFooterShouldBreakLineAtEachControlCharacter(string header, string expected)
+    {
+        // Arrange
+        using var stream = CreatePagingHeaderFooter(header, "&Lf_x000A_g");
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(HeaderFooterShouldBreakLineAtEachControlCharacter), stream);
+
+        // Assert
+        AssertBaselines(expected, pdfBytes, "ab");
+    }
+
+    [Fact]
+    public void HeaderFooterShouldKeepSpacesAroundText()
+    {
+        // Arrange
+        using var stream = CreatePagingHeaderFooter("&L  a&Rb  ", "&Cf");
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(HeaderFooterShouldKeepSpacesAroundText), stream);
+
+        // Assert
+        var letters = TestHelper.GetLetters(pdfBytes, 1);
+        var space = letters.First(static x => x.Value == " ").Width;
+        Assert.Equal(36d + (space * 2d), letters.Single(static x => x.Value == "a").StartBaseLine.X, 2);
+        Assert.Equal(559.32d - (space * 2d), letters.Single(static x => x.Value == "b").EndBaseLine.X, 0.05d);
+    }
+
+    // The body text has none of the letters a to i
+    private static MemoryStream CreatePagingHeaderFooter(string header, string footer, Action<SpreadsheetDocument>? postProcess = null) =>
+        CreatePagingWorkbook(
+            1,
+            1,
+            static sheet =>
+            {
+                sheet.PageSetup.Margins.Header = 0.5d;
+                sheet.PageSetup.Margins.Footer = 0.5d;
+            },
+            document =>
+            {
+                var worksheet = TestWorkbookFactory.GetWorksheet(document);
+                worksheet.RemoveAllChildren<HeaderFooter>();
+                worksheet.InsertAfter(new HeaderFooter(new OddHeader(header), new OddFooter(footer)), GetPageSetup(document));
+                postProcess?.Invoke(document);
+            });
+
+    // From the top of the page, within the size of one screen pixel
+    private static void AssertBaselines(string expected, byte[] pdfBytes, string texts)
+    {
+        var height = TestHelper.GetPageSize(pdfBytes, 1).Height;
+        var letters = TestHelper.GetLetters(pdfBytes, 1);
+        var baselines = texts.Select(x => height - letters.Single(y => y.Value[0] == x).StartBaseLine.Y).ToList();
+        var expectedBaselines = expected.Split(' ').Select(static x => Double.Parse(x, CultureInfo.InvariantCulture)).ToList();
+        Assert.Equal(expectedBaselines.Count, baselines.Count);
+        Assert.All(expectedBaselines.Zip(baselines), static x => Assert.Equal(x.First, x.Second, 0.6d));
+    }
+
+    //--------------------------------------------------------------------------------
+    // Page number of each sheet
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(null, "1/5 2/5 3/5 4/5 5/5")]
+    [InlineData(10, "1/5 2/5 10/5 11/5 12/5")]
+    [InlineData(0, "1/5 2/5 0/5 1/5 2/5")]
+    [InlineData(-1, "1/5 2/5 -1/5 0/5 1/5")]
+    public void HeaderFooterShouldContinuePageNumberFromPreviousSheet(int? secondFirstPageNumber, string expected)
+    {
+        // Arrange: a first page number without useFirstPageNumber has no effect
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook =>
+            {
+                foreach (var (name, rowCount) in new[] { ("First", 2), ("Second", 2), ("Third", 1) })
+                {
+                    var sheet = workbook.AddWorksheet(name);
+                    sheet.PageSetup.Header.Center.AddText(XLHFPredefinedText.PageNumber, XLHFOccurrence.AllPages);
+                    sheet.PageSetup.Header.Center.AddText("/", XLHFOccurrence.AllPages);
+                    sheet.PageSetup.Header.Center.AddText(XLHFPredefinedText.NumberOfPages, XLHFOccurrence.AllPages);
+                    sheet.PageSetup.FirstPageNumber = 7;
+                    for (var row = 1; row <= rowCount; row++)
+                    {
+                        sheet.Cell(row, 1).Style.Fill.BackgroundColor = XLColor.Red;
+                        sheet.PageSetup.AddHorizontalPageBreak(row);
+                    }
+                }
+            },
+            document =>
+            {
+                foreach (var sheet in document.WorkbookPart!.Workbook!.Descendants<Sheet>())
+                {
+                    var setup = TestWorkbookFactory.GetWorksheet(document, sheet.Name!.Value).GetFirstChild<PageSetup>()!;
+                    var number = sheet.Name!.Value == "Second" ? secondFirstPageNumber : null;
+                    setup.UseFirstPageNumber = number is null ? null : new DocumentFormat.OpenXml.BooleanValue(true);
+                    setup.FirstPageNumber = unchecked((uint)(number ?? 7));
+                }
+            });
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(HeaderFooterShouldContinuePageNumberFromPreviousSheet)}_{secondFirstPageNumber}", stream);
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', GetPageTexts(pdfBytes)));
     }
 
     //--------------------------------------------------------------------------------

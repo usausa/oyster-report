@@ -6,6 +6,7 @@ using ClosedXML.Excel.Drawings;
 
 using OysterReport.Internal;
 using OysterReport.Internal.OpenXml;
+using OysterReport.Internal.Pdf;
 
 // The same logo placed repeatedly on one sheet and once on each of several sheets
 [MemoryDiagnoser]
@@ -64,11 +65,13 @@ public class ImageDedupBenchmark
     // Same steps as OysterReportEngine.GeneratePdf(TemplateWorkbook, Stream), without reloading the template
     private long Generate(ReportWorkbook workbook)
     {
+        var fonts = new PdfFontManager(engine.FontResolver, FontLocator.Create(engine.RenderingOptions));
         var context = new ReportRenderContext
         {
             Workbook = workbook,
-            SheetPlans = PdfRenderPlanner.BuildPlan(workbook, engine.RenderingOptions),
+            SheetPlans = PdfRenderPlanner.BuildPlan(workbook, engine.RenderingOptions, fonts: fonts),
             FontResolver = engine.FontResolver,
+            Fonts = fonts,
             RenderingOptions = engine.RenderingOptions
         };
         using var output = new MemoryStream();

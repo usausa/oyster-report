@@ -88,6 +88,27 @@ public sealed class RenderOptionTests
     }
 
     [Fact]
+    public void MissingGlyphShouldIgnoreInvisibleLetter()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var cell = workbook.AddWorksheet("Report").Cell("A1");
+            cell.Value = "日本\t\U0001F600";
+            cell.Style.Font.FontName = "ＭＳ ゴシック";
+        });
+        var warnings = new List<ReportRenderWarning>();
+        var options = new ReportRenderOption { OnRenderWarning = warnings.Add };
+
+        // Act
+        Render(stream, options, new TestFontResolver(TestHelper.IpaExGothicFontPath));
+
+        // Assert
+        var warning = Assert.Single(warnings, static x => x.Kind == ReportRenderWarningKind.MissingGlyph);
+        Assert.Contains("characters=[\U0001F600]", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RestrictedFontShouldRaiseWarningAndStillEmbed()
     {
         // Arrange: OS/2 fsType = 0x0002 (Restricted License embedding)
@@ -109,6 +130,71 @@ public sealed class RenderOptionTests
         var warning = Assert.Single(warnings, static x => x.Kind == ReportRenderWarningKind.FontEmbeddingRestricted);
         Assert.Contains("restricted license", warning.Message, StringComparison.Ordinal);
         Assert.Contains("埋め込み", TestHelper.ExtractAllText(pdf), StringComparison.Ordinal);
+    }
+
+    //--------------------------------------------------------------------------------
+    // Cell text
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(null, 100, "左@16,91 中@173,212 右@322,333")]
+    [InlineData(0d, 100, "左@0,91 中@173,212 右@338,333")]
+    [InlineData(6d, 100, "左@50,91 中@173,212 右@288,333")]
+    [InlineData(6d, 50, "左@25,48 中@88,109 右@144,170")]
+    public void HorizontalCellTextPaddingShouldMoveText(double? padding, int scale, string expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.PageSetup.Scale = scale;
+            sheet.PageSetup.Margins.SetLeft(0.5d).SetTop(0.5d);
+            sheet.Range("A1:A3").Style.Font.FontName = "ＭＳ ゴシック";
+            sheet.Cell("A1").Value = "左";
+            sheet.Cell("A2").Value = "中";
+            sheet.Cell("A2").Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            sheet.Cell("A3").Value = "右";
+            sheet.Cell("A3").Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Right;
+        });
+
+        // Act
+        var pdf = Render(stream, new ReportRenderOption { HorizontalCellTextPadding = padding }, new TestFontResolver(TestHelper.IpaExGothicFontPath));
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetTextPositions(pdf));
+    }
+
+    [Theory]
+    [InlineData(null, XLFontUnderlineValues.Single, 100, "16,102,92,5 16,49,92,7")]
+    [InlineData(3d, XLFontUnderlineValues.Single, 100, "16,102,92,25 16,49,92,50")]
+    [InlineData(3d, XLFontUnderlineValues.Single, 50, "10,54,46,12.5 10,27,46,25")]
+    [InlineData(3d, XLFontUnderlineValues.Double, 100, "16,93,92,5 16,104,92,5 16,49,92,50")]
+    public void LineWidthShouldWidenThinLine(double? width, XLFontUnderlineValues underline, int scale, string expected)
+    {
+        // Arrange: double lines keep their width
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.PageSetup.Scale = scale;
+            sheet.PageSetup.Margins.SetLeft(0.5d).SetTop(0.5d);
+            sheet.Cell("A1").Value = "線";
+            sheet.Cell("A1").Style.Font.FontName = "ＭＳ ゴシック";
+            sheet.Cell("A1").Style.Font.Underline = underline;
+            sheet.Cell("A1").Style.Font.Strikethrough = true;
+            sheet.Cell("A1").Style.Font.FontColor = XLColor.Red;
+        });
+        var options = new ReportRenderOption();
+        if (width is { } value)
+        {
+            options.UnderlineWidth = value;
+            options.StrikeoutWidth = value * 2;
+        }
+
+        // Act
+        var pdf = Render(stream, options, new TestFontResolver(TestHelper.IpaExGothicFontPath));
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetRectPositions(pdf, (1d, 0d, 0d)));
     }
 
     //--------------------------------------------------------------------------------
@@ -194,10 +280,12 @@ public sealed class RenderOptionTests
         var directory = CreateFontDirectory();
         try
         {
-            // The workbook default font is Calibri (11pt); it is mapped to IPAexGothic in the configured directory
-            using var stream = TestWorkbookFactory.CreateWorkbook(static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "Text");
+            // The workbook standard font (11pt) is mapped to IPAexGothic in the configured directory
+            using var stream = TestWorkbookFactory.CreateWorkbook(
+                static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "Text",
+                static document => TestWorkbookFactory.SetStandardFont(document, "Corporate Gothic", 11d));
             var bytes = stream.ToArray();
-            var aliases = new Dictionary<string, IReadOnlyList<string>> { ["Calibri"] = ["IPAexGothic"] };
+            var aliases = new Dictionary<string, IReadOnlyList<string>> { ["Corporate Gothic"] = ["IPAexGothic"] };
 
             // Act
             using var configured = new TemplateWorkbook(new MemoryStream(bytes), new ReportRenderOption { UseSystemFonts = false, FontDirectories = [directory.FullName], FontAliases = aliases });
@@ -326,10 +414,8 @@ public sealed class RenderOptionTests
 
     private static TrueTypeFont ResolveFace(byte[] collection, string faceName, int? faceIndex)
     {
-        using var output = new MemoryStream();
-        var writer = new PdfDocumentWriter(output, compress: true);
-        var manager = new PdfFontManager(writer, new SingleFontResolver("Requested", collection, faceName, faceIndex), FontLocator.Create(new ReportRenderOption { UseSystemFonts = false }));
-        return manager.Resolve(new ReportFont { Name = "Requested" }, 11).Face.Font;
+        var manager = new PdfFontManager(new SingleFontResolver("Requested", collection, faceName, faceIndex), FontLocator.Create(new ReportRenderOption { UseSystemFonts = false }));
+        return manager.Resolve(new ReportFont { Name = "Requested" }, 11).Face;
     }
 
     private static int FindTable(byte[] font, string tag)

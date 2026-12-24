@@ -28,6 +28,62 @@ internal static class TestWorkbookFactory
         return stream;
     }
 
+    // The first sheet when the name is omitted
+    public static Worksheet GetWorksheet(SpreadsheetDocument document, string? name = null)
+    {
+        var workbookPart = document.WorkbookPart!;
+        var sheet = workbookPart.Workbook!.Descendants<Sheet>().First(x => (name is null) || (x.Name?.Value == name));
+        return ((WorksheetPart)workbookPart.GetPartById(sheet.Id!.Value!)).Worksheet!;
+    }
+
+    public static void SetStandardFont(SpreadsheetDocument document, string name, double size)
+    {
+        var font = document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!.Fonts!.Elements<Font>().First();
+        font.FontName = new FontName { Val = name };
+        font.FontSize = new FontSize { Val = size };
+    }
+
+    public static void SetSheetFormat(SpreadsheetDocument document, SheetFormatProperties? format, params IReadOnlyCollection<Column> columns)
+    {
+        var worksheet = document.WorkbookPart!.WorksheetParts.First().Worksheet!;
+        worksheet.RemoveAllChildren<SheetFormatProperties>();
+        worksheet.RemoveAllChildren<Columns>();
+        var sheetData = worksheet.GetFirstChild<SheetData>()!;
+        if (format is not null)
+        {
+            worksheet.InsertBefore(format, sheetData);
+        }
+
+        if (columns.Count > 0)
+        {
+            worksheet.InsertBefore(new Columns(columns), sheetData);
+        }
+    }
+
+    public static void SetDefinedNames(SpreadsheetDocument document, params IEnumerable<DefinedName> names) =>
+        document.WorkbookPart!.Workbook!.DefinedNames = new DefinedNames(names);
+
+    // The pictures refer to the image as rId1
+    public static void SetDrawing(SpreadsheetDocument document, string anchors, byte[]? image = null)
+    {
+        var worksheet = GetWorksheet(document);
+        var worksheetPart = worksheet.WorksheetPart!;
+        var drawingsPart = worksheetPart.AddNewPart<DrawingsPart>();
+        if (image is not null)
+        {
+            using var imageStream = new MemoryStream(image, writable: false);
+            drawingsPart.AddImagePart(ImagePartType.Png, "rId1").FeedData(imageStream);
+        }
+
+        const string namespaces =
+            "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" " +
+            "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" " +
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes($"<xdr:wsDr {namespaces}>{anchors}</xdr:wsDr>"));
+        drawingsPart.FeedData(stream);
+        worksheet.InsertBefore(new Drawing { Id = worksheetPart.GetIdOfPart(drawingsPart) }, worksheet.GetFirstChild<TableParts>());
+    }
+
     // Rewrites an ARGB value in the stylesheet (e.g. into the 00RRGGBB form openpyxl writes for 6-digit colors)
     public static void ReplaceRgbColor(SpreadsheetDocument document, string source, string replacement)
     {

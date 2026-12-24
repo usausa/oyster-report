@@ -1,12 +1,17 @@
 namespace OysterReport.Internal.Pdf;
 
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 
 internal sealed class TrueTypeFont
 {
+    private const int MonospacedProportion = 9;
+    private const int VerticalHeaderLength = 36;
+    private const int GlyphHeaderLength = 10;
+
     private readonly byte[] data;
-    private readonly Dictionary<string, (int Offset, int Length)> tables = [with(StringComparer.Ordinal)];
+    private readonly Dictionary<string, (int Offset, int Length)> tables;
     private readonly CharacterMap cmap = new();
     private uint[] loca = [];
     private bool hasPostScriptName;
@@ -58,11 +63,22 @@ internal sealed class TrueTypeFont
 
     public string PostScriptName { get; private set; } = "Font";
 
-    private TrueTypeFont(byte[] data) => this.data = data;
+    public bool IsMonospaced { get; private set; }
+
+    [field: MaybeNull]
+    public FontDesign Design => field ??= FontDesign.Create(this);
+
+    [field: MaybeNull]
+    private Dictionary<int, int> VerticalGlyphs => field ??= VerticalGlyphReader.Read(this);
+
+    private TrueTypeFont(byte[] data, Dictionary<string, (int Offset, int Length)> tables)
+    {
+        this.data = data;
+        this.tables = tables;
+    }
 
     public static TrueTypeFont Load(byte[] data, int faceIndex = 0)
     {
-        var font = new TrueTypeFont(data);
         var offset = 0;
         if (U32(data, 0) == 0x74746366)
         {
@@ -75,19 +91,28 @@ internal sealed class TrueTypeFont
             offset = (int)U32(data, 12 + (faceIndex * 4));
         }
 
-        font.IsCompactFont = U32(data, offset) == 0x4F54544F;
         int numTables = U16(data, offset + 4);
+        var tables = new Dictionary<string, (int Offset, int Length)>(StringComparer.Ordinal);
         for (var i = 0; i < numTables; i++)
         {
             var rec = offset + 12 + (i * 16);
-            font.tables[Encoding.ASCII.GetString(data, rec, 4)] = ((int)U32(data, rec + 8), (int)U32(data, rec + 12));
+            tables[Encoding.ASCII.GetString(data, rec, 4)] = ((int)U32(data, rec + 8), (int)U32(data, rec + 12));
         }
 
-        font.Parse();
+        var font = new TrueTypeFont(data, tables) { IsCompactFont = U32(data, offset) == 0x4F54544F };
+        font.ParseMetrics();
+        font.ParseOutlines();
         return font;
     }
 
-    private void Parse()
+    public static TrueTypeFont LoadMetrics(byte[] data, Dictionary<string, (int Offset, int Length)> tables)
+    {
+        var font = new TrueTypeFont(data, tables);
+        font.ParseMetrics();
+        return font;
+    }
+
+    private void ParseMetrics()
     {
         var head = Table("head");
         UnitsPerEm = U16(data, head + 18);
@@ -95,7 +120,6 @@ internal sealed class TrueTypeFont
         YMin = S16(data, head + 38);
         XMax = S16(data, head + 40);
         YMax = S16(data, head + 42);
-        var indexToLocFormat = S16(data, head + 50);
 
         NumGlyphs = U16(data, Table("maxp") + 4);
 
@@ -122,16 +146,6 @@ internal sealed class TrueTypeFont
             }
         }
 
-        if (!IsCompactFont)
-        {
-            var locaOffset = Table("loca");
-            loca = new uint[NumGlyphs + 1];
-            for (var g = 0; g <= NumGlyphs; g++)
-            {
-                loca[g] = indexToLocFormat == 0 ? (uint)U16(data, locaOffset + (g * 2)) * 2 : U32(data, locaOffset + (g * 4));
-            }
-        }
-
         if (tables.TryGetValue("post", out var post))
         {
             ItalicAngle = S16(data, post.Offset + 4) + (U16(data, post.Offset + 6) / 65536d);
@@ -149,6 +163,7 @@ internal sealed class TrueTypeFont
             StrikeoutSize = S16(data, o + 26);
             StrikeoutPosition = S16(data, o + 28);
             FamilyClass = S16(data, o + 30);
+            IsMonospaced = data[o + 35] == MonospacedProportion;
             fsSelection = U16(data, o + 62);
             typoAscender = S16(data, o + 68);
             typoDescender = S16(data, o + 70);
@@ -199,8 +214,12 @@ internal sealed class TrueTypeFont
             XHeight = (int)(0.66 * CellAscent);
         }
 
-        ParseName();
         ParseCmap();
+    }
+
+    private void ParseOutlines()
+    {
+        ParseName();
         if (IsCompactFont)
         {
             var (offset, length) = tables["CFF "];
@@ -210,6 +229,16 @@ internal sealed class TrueTypeFont
                 // Fall back to the Compact Font name index when the name table has no PostScript name
                 PostScriptName = Encoding.ASCII.GetString(CompactFont.Get(CompactFont.Names, 0));
             }
+
+            return;
+        }
+
+        var isShortFormat = S16(data, Table("head") + 50) == 0;
+        var locaOffset = Table("loca");
+        loca = new uint[NumGlyphs + 1];
+        for (var g = 0; g <= NumGlyphs; g++)
+        {
+            loca[g] = isShortFormat ? (uint)U16(data, locaOffset + (g * 2)) * 2 : U32(data, locaOffset + (g * 4));
         }
     }
 
@@ -397,7 +426,23 @@ internal sealed class TrueTypeFont
 
     public bool HasGlyph(int codePoint) => cmap.TryGet(codePoint, out _);
 
+    public bool TryGetGlyphId(int codePoint, out ushort glyphId) => cmap.TryGet(codePoint, out glyphId);
+
+    public int GetVerticalGlyphId(int codePoint)
+    {
+        int glyphId = GetGlyphId(codePoint);
+        return VerticalText.HasForm(codePoint) && VerticalGlyphs.TryGetValue(glyphId, out var verticalGlyphId) && (verticalGlyphId < NumGlyphs) ? verticalGlyphId : glyphId;
+    }
+
     public int GetAdvanceWidth(int glyphId) => advanceWidths[glyphId];
+
+    public int GetAdvanceHeight(int glyphId)
+    {
+        var header = GetTable("vhea");
+        var metrics = GetTable("vmtx");
+        var offset = header.Length < VerticalHeaderLength ? -1 : (Math.Min(glyphId + 1, U16(header, VerticalHeaderLength - 2)) - 1) * 4;
+        return (offset >= 0) && (offset + 2 <= metrics.Length) ? U16(metrics, offset) : UnitsPerEm;
+    }
 
     public short GetLeftSideBearing(int glyphId) => leftSideBearings[glyphId];
 
@@ -405,6 +450,14 @@ internal sealed class TrueTypeFont
     {
         var glyf = Table("glyf");
         return data.AsSpan(glyf + (int)loca[glyphId], (int)(loca[glyphId + 1] - loca[glyphId]));
+    }
+
+    public bool TryGetGlyphBounds(int glyphId, out TextBox bounds)
+    {
+        var glyph = GetGlyphData(glyphId);
+        var hasOutline = glyph.Length >= GlyphHeaderLength;
+        bounds = hasOutline ? new TextBox(S16(glyph, 2), -S16(glyph, 8), S16(glyph, 6), -S16(glyph, 4)) : default;
+        return hasOutline;
     }
 
     public ReadOnlySpan<byte> GetTable(string tag) => tables.TryGetValue(tag, out var t) ? data.AsSpan(t.Offset, t.Length) : [];

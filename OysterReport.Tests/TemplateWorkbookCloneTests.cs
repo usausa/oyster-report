@@ -54,12 +54,13 @@ public sealed class TemplateWorkbookCloneTests
             Assert.NotSame(sheetA.HeaderFooter, sheetB.HeaderFooter);
             Assert.Equal(sheetA.HeaderFooter, sheetB.HeaderFooter);
 
-            if (sheetA.PrintArea is not null)
-            {
-                Assert.NotNull(sheetB.PrintArea);
-                Assert.NotSame(sheetA.PrintArea, sheetB.PrintArea);
-                Assert.Equal(sheetA.PrintArea, sheetB.PrintArea);
-            }
+            AssertSeparateCollectionInstances(sheetA.PrintAreas, sheetB.PrintAreas);
+            Assert.Equal(sheetA.PrintAreas, sheetB.PrintAreas);
+            Assert.Equal(sheetA.TitleRows, sheetB.TitleRows);
+            Assert.Equal(sheetA.TitleColumns, sheetB.TitleColumns);
+            Assert.Equal(sheetA.UnsupportedSettings, sheetB.UnsupportedSettings);
+            Assert.Equal(sheetA.TemplateIndex, sheetB.TemplateIndex);
+            Assert.Equal(sheetA.IsHidden, sheetB.IsHidden);
 
             AssertSeparateCollectionInstances(sheetA.Rows, sheetB.Rows);
             AssertSeparateCollectionInstances(sheetA.Columns, sheetB.Columns);

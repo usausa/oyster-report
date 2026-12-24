@@ -2,6 +2,8 @@ namespace OysterReport.Internal;
 
 using System.IO.Compression;
 
+using OysterReport.Internal.Pdf;
+
 internal sealed record ReportRenderContext
 {
     public ReportWorkbook Workbook { get; init; } = new();
@@ -9,6 +11,8 @@ internal sealed record ReportRenderContext
     public IReadOnlyList<PdfRenderSheetPlan> SheetPlans { get; init; } = [];
 
     public IReportFontResolver? FontResolver { get; init; }
+
+    public PdfFontManager? Fonts { get; init; }
 
     public ReportRenderOption RenderingOptions { get; init; } = new();
 
