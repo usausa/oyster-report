@@ -180,6 +180,43 @@ public sealed class PdfInfrastructureTests
         Assert.Equal(font.GetAdvanceWidth(font.GetGlyphId('本')), subsetFont.GetAdvanceWidth(hon));
     }
 
+    [Fact]
+    public void TrueTypeSubsetShouldWriteChecksums()
+    {
+        // Arrange
+        var font = TrueTypeFont.Load(IpaExGothic.Value);
+        var subset = new TrueTypeSubset(font);
+        foreach (var value in "日本語ABC")
+        {
+            subset.IncludeGlyph(font.GetGlyphId(value));
+        }
+
+        // Act
+        var data = subset.Encode();
+
+        // Assert: the checksum of "head" does not include its own field, and the length of the table is not a multiple of four
+        Assert.Equal(0xB1B0AFBA, SumWords(data));
+        TestHelper.FindFontTable(data, "head").Slice(8, 4).Clear();
+        for (var i = 0; i < BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4)); i++)
+        {
+            var record = data.AsSpan(12 + (i * 16));
+            var offset = (int)BinaryPrimitives.ReadUInt32BigEndian(record[8..]);
+            var length = ((int)BinaryPrimitives.ReadUInt32BigEndian(record[12..]) + 3) & ~3;
+            Assert.Equal(BinaryPrimitives.ReadUInt32BigEndian(record[4..]), SumWords(data.AsSpan(offset, length)));
+        }
+    }
+
+    private static uint SumWords(ReadOnlySpan<byte> data)
+    {
+        var sum = 0u;
+        for (var i = 0; i < data.Length; i += 4)
+        {
+            sum += BinaryPrimitives.ReadUInt32BigEndian(data[i..]);
+        }
+
+        return sum;
+    }
+
     //--------------------------------------------------------------------------------
     // Compact Font
     //--------------------------------------------------------------------------------
@@ -282,6 +319,50 @@ public sealed class PdfInfrastructureTests
     }
 
     //--------------------------------------------------------------------------------
+    // Number
+    //--------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(0d, "0")]
+    [InlineData(0.0001d, "0.0001")]
+    [InlineData(0.00004d, "0")]
+    [InlineData(-0.00004d, "-0")]
+    [InlineData(0.00006d, "0.0001")]
+    [InlineData(-0.5d, "-0.5")]
+    [InlineData(1.0203d, "1.0203")]
+    [InlineData(12.34d, "12.34")]
+    [InlineData(99.99996d, "100")]
+    [InlineData(-841.92d, "-841.92")]
+    [InlineData(99999.9999d, "99999.9999")]
+    [InlineData(99999.99996d, "100000")]
+    [InlineData(100000d, "100000")]
+    [InlineData(-1234567.5d, "-1234567.5")]
+    public void PdfByteBufferShouldWriteNumber(double value, string expected)
+    {
+        Assert.Equal(expected, WriteNumber(value));
+    }
+
+    [Fact]
+    public void PdfByteBufferShouldWriteNumbersInFourDecimals()
+    {
+        // Arrange: the second ones have a tie at the fifth decimal
+        var values = Enumerable.Range(-20001, 40003).SelectMany(static x => new[] { x * 0.12d, x / 20000d, x * 5.0001d, x / 7d }).ToList();
+
+        // Act
+        var result = values.Select(WriteNumber);
+
+        // Assert
+        Assert.Equal(values.Select(static x => x.ToString("0.####", CultureInfo.InvariantCulture)), result);
+    }
+
+    private static string WriteNumber(double value)
+    {
+        using var buffer = new PdfByteBuffer();
+        buffer.WriteNumber(value);
+        return Encoding.ASCII.GetString(buffer.WrittenSpan);
+    }
+
+    //--------------------------------------------------------------------------------
     // Writer
     //--------------------------------------------------------------------------------
 
@@ -299,6 +380,17 @@ public sealed class PdfInfrastructureTests
         Assert.Equal("日本語 目次", text);
         Assert.Contains(letters, static x => (x.FontName is not null) && x.FontName.EndsWith("+IPAexGothic", StringComparison.Ordinal));
         Assert.True(pdf.Length < 20000);
+    }
+
+    [Fact]
+    public void PdfDocumentWriterShouldMapSurrogatePairToUnicode()
+    {
+        // Act
+        var pdf = WritePdf(compress: true, draw: static (page, font) =>
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 40, 60, "𠮟A𠮟"));
+
+        // Assert
+        Assert.Equal("𠮟A𠮟", TestHelper.GetPageText(pdf, 1));
     }
 
     [Fact]
@@ -324,11 +416,288 @@ public sealed class PdfInfrastructureTests
             }
         });
 
-        // Assert
+        // Assert: the font and the spacing are written once
         var content = Encoding.Latin1.GetString(pdf);
         Assert.Contains("Tf 0.5 Tc 1.5 0 0.25 1 20 40 Tm", content, StringComparison.Ordinal);
-        Assert.Contains("Tf 0.5 Tc 0 1.5 -1 0.25 20 40 Tm", content, StringComparison.Ordinal);
-        Assert.Contains("Tf 0.5 Tc 0 -1.5 1 -0.25 20 40 Tm", content, StringComparison.Ordinal);
+        Assert.Contains("Tj\n0 1.5 -1 0.25 20 40 Tm", content, StringComparison.Ordinal);
+        Assert.Contains("Tj\n0 -1.5 1 -0.25 20 40 Tm", content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldEncodeLetters()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 0, 60, "ABCDEFGHIJKLMNO");
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 0, 80, "Aあ\tPあO");
+        });
+
+        // Assert: letters share a code, and the tab is not drawn
+        Assert.EndsWith(" <0001001000110010000F> Tj ET\nQ\n", GetContent(pdf), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldEncodeMissingLetters()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, font: File.ReadAllBytes(AssetPath("OysterTestCompactFont.otf")), draw: static (page, font) =>
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 0, 60, $"zAz{(char)0x7F}{(char)0x80}A"));
+
+        // Assert
+        Assert.Contains(" <000000010000000000000001> Tj", GetContent(pdf), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldJoinFillsAndTextsInSameColor()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, 0);
+            page.FillRect(PdfColor.Black, 10, 10, 20, 5);
+            page.FillRect(PdfColor.Black, 10, 20, 20, 5);
+            page.ShowText(style, 20, 60, "AB");
+            page.ShowText(style, 20, 80, "BA");
+            page.FillRect(PdfColor.Black, 10, 30, 20, 5);
+            page.ShowText(style, 20, 90, "A");
+        });
+
+        // Assert
+        Assert.Equal(
+            "q\n0 0 0 rg\n10 85 20 5 re f\n10 75 20 5 re f\n" +
+            "BT /F1 12 Tf 1 0 0 1 20 40 Tm <00010002> Tj\n1 0 0 1 20 20 Tm <00020001> Tj ET\n" +
+            "10 65 20 5 re f\n" +
+            "BT 1 0 0 1 20 10 Tm <0001> Tj ET\nQ\n",
+            GetContent(pdf));
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldSeparateColors()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var red = new PdfColor(255, 255, 0, 0);
+            page.FillRect(red, 10, 10, 20, 5);
+            page.FillRect(red with { A = 128 }, 10, 20, 20, 5);
+            page.ShowText(new PdfTextStyle(font, 0, red, 0) { CharacterSpacing = 0.5 }, 20, 60, "AB");
+            page.ShowText(new PdfTextStyle(font, 0, PdfColor.Black, 0) { CharacterSpacing = 0.5 }, 20, 80, "AB");
+        });
+
+        // Assert: the font and the spacing are set again for each color, even if the size is zero
+        Assert.Equal(
+            "q\n1 0 0 rg\n10 85 20 5 re f\nQ\n" +
+            "q\n1 0 0 rg\n/GS2 gs\n10 75 20 5 re f\nQ\n" +
+            "q\n1 0 0 rg\nBT /F1 0 Tf 0.5 Tc 1 0 0 1 20 40 Tm <00010002> Tj ET\nQ\n" +
+            "q\n0 0 0 rg\nBT /F1 0 Tf 0.5 Tc 1 0 0 1 20 20 Tm <00010002> Tj ET\nQ\n",
+            GetContent(pdf));
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldWriteFontAndSpacingWhenTheyChange()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, 0);
+            page.ShowText(style with { Size = 0, CharacterSpacing = 0.5 }, 0, 10, "AB");
+            page.ShowText(style with { Size = 0 }, 0, 20, "A");
+            page.ShowText(style with { Size = 0, CharacterSpacing = 0.5 }, 0, 30, "AB");
+            page.ShowText(style, 0, 40, "AB");
+            page.ShowText(style with { Face = TrueTypeFont.Load(IpaExGothic.Value) }, 0, 50, "AB");
+            page.ShowText(style, 0, 60, "AB");
+        });
+
+        // Assert: a single letter does not need the spacing
+        Assert.Equal(
+            "q\n0 0 0 rg\nBT /F1 0 Tf 0.5 Tc 1 0 0 1 0 90 Tm <00010002> Tj\n" +
+            "1 0 0 1 0 80 Tm <0001> Tj\n" +
+            "1 0 0 1 0 70 Tm <00010002> Tj\n" +
+            "/F1 12 Tf 0 Tc 1 0 0 1 0 60 Tm <00010002> Tj\n" +
+            "/F2 12 Tf 1 0 0 1 0 50 Tm <00010002> Tj\n" +
+            "/F1 12 Tf 1 0 0 1 0 40 Tm <00010002> Tj ET\nQ\n",
+            GetContent(pdf));
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldCloseFillBeforeOtherOperators()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            Action[] operations =
+            [
+                page.Save,
+                page.Restore,
+                () => page.Scale(0.5),
+                () => page.ClipRect(10, 10, 20, 5),
+                () => page.FillRects(PdfColor.Black, [new ReportRect { X = 10, Y = 10, Width = 20, Height = 5 }]),
+                () => page.StrokeLine(PdfColor.Black, 1, [2, 1], 10, 10, 30, 10),
+                () => page.DrawImage(9, 10, 10, 20, 5)
+            ];
+            foreach (var operation in operations)
+            {
+                page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 20, 60, "A");
+                operation();
+            }
+        });
+
+        // Assert
+        const string text = "q\n0 0 0 rg\nBT /F1 12 Tf 1 0 0 1 20 40 Tm <0001> Tj ET\nQ\n";
+        Assert.Equal(
+            $"{text}q\n" +
+            $"{text}Q\n" +
+            $"{text}0.5 0 0 0.5 0 50 cm\n" +
+            $"{text}10 85 20 5 re W n\n" +
+            $"{text}q\n0 0 0 rg\n10 85 20 5 re\nf\nQ\n" +
+            $"{text}q\n0 0 0 RG\n1 w 0 J 0 j [2 1]0 d 10 90 m 30 90 l S\nQ\n" +
+            $"{text}q 20 0 0 5 10 85 cm /Im9 Do Q\n",
+            GetContent(pdf));
+    }
+
+    [Theory]
+    [InlineData(nameof(TextDirection.Horizontal), 0d, 1d, 30d, 60d, "10 0 Td")]
+    [InlineData(nameof(TextDirection.Horizontal), 0.25d, 0.5d, 30d, 60d, "20 0 Td")]
+    [InlineData(nameof(TextDirection.Horizontal), 0d, 1d, 20d, 70d, "1 0 0 1 20 30 Tm")]
+    [InlineData(nameof(TextDirection.Stacked), 0d, 0.5d, 20d, 70d, "0 -10 Td")]
+    [InlineData(nameof(TextDirection.Stacked), 0d, 1d, 30d, 60d, "1 0 0 1 30 40 Tm")]
+    [InlineData(nameof(TextDirection.Stacked), 0.25d, 1d, 20d, 70d, "1 0 0.25 1 20 30 Tm")]
+    [InlineData(nameof(TextDirection.Up), 0d, 1d, 20d, 50d, "0 1 -1 0 20 50 Tm")]
+    [InlineData(nameof(TextDirection.Down), 0d, 1d, 20d, 60d, "0 -1 1 -0 20 40 Tm")]
+    public void PdfPageCanvasShouldMoveContinuedText(string direction, double skew, double widthScale, double x, double y, string expected)
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, skew) { Direction = Enum.Parse<TextDirection>(direction), WidthScale = widthScale };
+            page.ShowText(style, 20, 60, "A");
+            page.ShowText(style, x, y, "A", true);
+        });
+
+        // Assert
+        Assert.EndsWith($" Tm <0001> Tj\n{expected} <0001> Tj ET\nQ\n", GetContent(pdf), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldNotAccumulateRoundingOfContinuedText()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), i / 3d, 60, "A", i > 0);
+            }
+        });
+
+        // Assert: the last one is moved by one point in total
+        Assert.EndsWith("\n0.3333 0 Td <0001> Tj\n0.3334 0 Td <0001> Tj\n0.3333 0 Td <0001> Tj ET\nQ\n", GetContent(pdf), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldNotMoveContinuedTextInOtherDirection()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, 0);
+            page.ShowText(style with { Direction = TextDirection.Down }, 20, 60, "A");
+            page.ShowText(style with { Direction = TextDirection.Stacked }, 20, 70, "A", true);
+        });
+
+        // Assert
+        Assert.EndsWith(" 0 -1 1 -0 20 40 Tm <0001> Tj\n1 0 0 1 20 30 Tm <0001> Tj ET\nQ\n", GetContent(pdf), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldWriteFontAndSpacingOutsideClip()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, 0) { CharacterSpacing = 0.5 };
+            page.ShowText(style, 0, 10, "AB");
+            for (var y = 20; y <= 40; y += 20)
+            {
+                page.BeginTextClip(new ReportRect { X = 10, Y = y, Width = 30, Height = 20 });
+                page.ShowText(style, 10, y + 15, "AB");
+                page.FillRect(PdfColor.Black, 10, y + 16, 30, 1);
+                page.EndTextClip();
+            }
+
+            page.ShowText(style, 0, 90, "AB");
+        });
+
+        // Assert
+        Assert.Equal(
+            "q\n0 0 0 rg\nBT /F1 12 Tf 0.5 Tc 1 0 0 1 0 90 Tm <00010002> Tj ET\n" +
+            "q 10 60 30 20 re W n\nBT 1 0 0 1 10 65 Tm <00010002> Tj ET\n10 63 30 1 re f\nQ\n" +
+            "q 10 40 30 20 re W n\nBT 1 0 0 1 10 45 Tm <00010002> Tj ET\n10 43 30 1 re f\nQ\n" +
+            "BT 1 0 0 1 0 10 Tm <00010002> Tj ET\nQ\n",
+            GetContent(pdf));
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldRestoreFontAndSpacingAfterClip()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, 0) { CharacterSpacing = 0.5 };
+            var small = style with { Size = 10, CharacterSpacing = 1 };
+            page.ShowText(style, 10, 10, "AB");
+            page.BeginTextClip(new ReportRect { X = 10, Y = 20, Width = 30, Height = 20 });
+            page.ShowText(small, 10, 35, "AB");
+            page.ShowText(style, 10, 35, "AB");
+            page.EndTextClip();
+            page.ShowText(small, 10, 60, "AB");
+            page.ShowText(style, 10, 80, "AB");
+        });
+
+        // Assert
+        Assert.Equal(
+            "q\n0 0 0 rg\nBT /F1 12 Tf 0.5 Tc 1 0 0 1 10 90 Tm <00010002> Tj ET\n" +
+            "/F1 10 Tf 1 Tc q 10 60 30 20 re W n\n" +
+            "BT 1 0 0 1 10 65 Tm <00010002> Tj\n/F1 12 Tf 0.5 Tc 1 0 0 1 10 65 Tm <00010002> Tj ET\nQ\n" +
+            "BT 1 0 0 1 10 40 Tm <00010002> Tj\n/F1 12 Tf 0.5 Tc 1 0 0 1 10 20 Tm <00010002> Tj ET\nQ\n",
+            GetContent(pdf));
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldKeepClipForOtherColors()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            page.BeginTextClip(new ReportRect { X = 10, Y = 20, Width = 30, Height = 20 });
+            page.FillRect(new PdfColor(255, 255, 0, 0), 10, 36, 30, 1);
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 10, 35, "A");
+            page.EndTextClip();
+        });
+
+        // Assert
+        Assert.Equal(
+            "q\n1 0 0 rg\nq 10 60 30 20 re W n\n10 63 30 1 re f\nQ\nQ\n" +
+            "q\n0 0 0 rg\n/F1 12 Tf q 10 60 30 20 re W n\nBT 1 0 0 1 10 65 Tm <0001> Tj ET\nQ\nQ\n",
+            GetContent(pdf));
+    }
+
+    [Fact]
+    public void PdfPageCanvasShouldNotWriteUnusedClip()
+    {
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+        {
+            var style = new PdfTextStyle(font, 12, PdfColor.Black, 0);
+            page.ShowText(style, 20, 60, "A");
+            page.BeginTextClip(new ReportRect { X = 10, Y = 20, Width = 30, Height = 20 });
+            page.EndTextClip();
+            page.ShowText(style, 20, 80, "A");
+        });
+
+        // Assert
+        Assert.Equal("q\n0 0 0 rg\nBT /F1 12 Tf 1 0 0 1 20 40 Tm <0001> Tj\n1 0 0 1 20 20 Tm <0001> Tj ET\nQ\n", GetContent(pdf));
     }
 
     [Fact]
@@ -527,6 +896,14 @@ public sealed class PdfInfrastructureTests
         writer.EndPage(page);
         writer.Close();
         return output.ToArray();
+    }
+
+    // The content of the page is the first stream
+    private static string GetContent(byte[] pdf)
+    {
+        var text = Encoding.Latin1.GetString(pdf);
+        var start = text.IndexOf("stream\n", StringComparison.Ordinal) + "stream\n".Length;
+        return text[start..text.IndexOf("\nendstream", StringComparison.Ordinal)];
     }
 
     // Wraps a single sfnt into a collection with the given number of faces sharing the same tables

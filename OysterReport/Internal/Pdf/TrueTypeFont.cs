@@ -14,6 +14,7 @@ internal sealed class TrueTypeFont
     private readonly Dictionary<string, (int Offset, int Length)> tables;
     private readonly CharacterMap cmap = new();
     private uint[] loca = [];
+    private int glyphOffset;
     private bool hasPostScriptName;
     private ushort[] advanceWidths = [];
     private short[] leftSideBearings = [];
@@ -234,6 +235,7 @@ internal sealed class TrueTypeFont
         }
 
         var isShortFormat = S16(data, Table("head") + 50) == 0;
+        glyphOffset = Table("glyf");
         var locaOffset = Table("loca");
         loca = new uint[NumGlyphs + 1];
         for (var g = 0; g <= NumGlyphs; g++)
@@ -446,11 +448,8 @@ internal sealed class TrueTypeFont
 
     public short GetLeftSideBearing(int glyphId) => leftSideBearings[glyphId];
 
-    public ReadOnlySpan<byte> GetGlyphData(int glyphId)
-    {
-        var glyf = Table("glyf");
-        return data.AsSpan(glyf + (int)loca[glyphId], (int)(loca[glyphId + 1] - loca[glyphId]));
-    }
+    public ReadOnlySpan<byte> GetGlyphData(int glyphId) =>
+        data.AsSpan(glyphOffset + (int)loca[glyphId], (int)(loca[glyphId + 1] - loca[glyphId]));
 
     public bool TryGetGlyphBounds(int glyphId, out TextBox bounds)
     {

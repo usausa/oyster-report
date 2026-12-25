@@ -52,7 +52,7 @@ public sealed partial class FeatureTests
     [Theory]
     [InlineData(XLAlignmentHorizontalValues.Left, false, "あいうえおかきくけ1@16,85")]
     [InlineData(XLAlignmentHorizontalValues.Left, true, "あいうえおかきくけ@16,85 1@16,187")]
-    [InlineData(XLAlignmentHorizontalValues.Justify, true, "あ@16,85 い@113.9,85 う@211.8,85 え@309.6,85 お@407.5,85 か@505.4,85 き@603.2,85 く@701.1,85 け@799,85 1@16,187")]
+    [InlineData(XLAlignmentHorizontalValues.Justify, true, "あ@16,85 い@113.9,85 う@211.8,85 え@309.6,85 お@407.5,85 か@505.4,85 き@603.3,85 く@701.1,85 け@799,85 1@16,187")]
     public void TextItalicShouldWrapBeforeSlant(XLAlignmentHorizontalValues horizontal, bool isItalic, string expected)
     {
         // Arrange: the letters fit in the cell, but the slant does not

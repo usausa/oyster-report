@@ -128,6 +128,7 @@ internal sealed class PdfDocumentWriter
 
     internal void EndPage(PdfPageCanvas page)
     {
+        page.CloseFill();
         var contentId = Reserve();
         WriteStream(contentId, string.Empty, page.Content.WrittenSpan);
         page.Content.Dispose();
@@ -211,9 +212,24 @@ internal sealed class PdfDocumentWriter
 
 internal sealed class PdfPageCanvas
 {
+    private const double PositionScale = 10000d;
+
     private static readonly byte[][] ColorComponents = CreateColorComponents();
 
     private readonly PdfDocumentWriter document;
+
+    private bool isFillOpen;
+    private PdfColor fillColor;
+
+    private ReportRect? textClip;
+    private bool isTextClipOpen;
+
+    private bool isTextOpen;
+    private TextState textState;
+    private TextState outerTextState;
+    private TextDirection textDirection;
+    private double textLeft;
+    private double textBottom;
 
     public PdfPageCanvas(PdfDocumentWriter document, double width, double height)
     {
@@ -247,15 +263,90 @@ internal sealed class PdfPageCanvas
 
     private static void Op(PdfByteBuffer content, [InterpolatedStringHandlerArgument(nameof(content))] ref PdfOperatorHandler handler) => handler.EndOperator(content);
 
-    public void Save() => Content.Write("q\n"u8);
+    public void Save()
+    {
+        CloseFill();
+        Content.Write("q\n"u8);
+    }
 
-    public void Restore() => Content.Write("Q\n"u8);
+    public void Restore()
+    {
+        CloseFill();
+        Content.Write("Q\n"u8);
+    }
 
-    public void Scale(double scale) => Op(Content, $"{scale} 0 0 {scale} 0 {Height * (1d - scale)} cm");
+    public void Scale(double scale)
+    {
+        CloseFill();
+        Op(Content, $"{scale} 0 0 {scale} 0 {Height * (1d - scale)} cm");
+    }
 
     private double Y(double y) => Height - y;
 
-    public void ClipRect(double x, double y, double w, double h) => Op(Content, $"{x} {Y(y + h)} {w} {h} re W n");
+    public void ClipRect(double x, double y, double w, double h)
+    {
+        CloseFill();
+        Op(Content, $"{x} {Y(y + h)} {w} {h} re W n");
+    }
+
+    public void BeginTextClip(ReportRect bounds) => textClip = bounds;
+
+    public void EndTextClip()
+    {
+        CloseTextClip();
+        textClip = null;
+    }
+
+    private void OpenTextClip()
+    {
+        if (isTextClipOpen || (textClip is not { } bounds))
+        {
+            return;
+        }
+
+        CloseText();
+        Op(Content, $"q {bounds.X} {Y(bounds.Y + bounds.Height)} {bounds.Width} {bounds.Height} re W n");
+        isTextClipOpen = true;
+        outerTextState = textState;
+    }
+
+    private void CloseTextClip()
+    {
+        if (isTextClipOpen)
+        {
+            CloseText();
+            Content.Write("Q\n"u8);
+            isTextClipOpen = false;
+            textState = outerTextState;
+        }
+    }
+
+    private void OpenFill(PdfColor color)
+    {
+        if (isFillOpen && (color == fillColor))
+        {
+            return;
+        }
+
+        CloseFill();
+        Content.Write("q\n"u8);
+        SetFill(color);
+        isFillOpen = true;
+        fillColor = color;
+        textState.Size = Double.NaN;
+        textState.Spacing = 0d;
+    }
+
+    public void CloseFill()
+    {
+        CloseTextClip();
+        CloseText();
+        if (isFillOpen)
+        {
+            Content.Write("Q\n"u8);
+            isFillOpen = false;
+        }
+    }
 
     private void SetFill(PdfColor c)
     {
@@ -307,10 +398,10 @@ internal sealed class PdfPageCanvas
 
     public void FillRect(PdfColor color, double x, double y, double w, double h)
     {
-        Save();
-        SetFill(color);
+        CloseText();
+        OpenFill(color);
+        OpenTextClip();
         Op(Content, $"{x} {Y(y + h)} {w} {h} re f");
-        Restore();
     }
 
     public void StrokeLine(PdfColor color, double width, ReadOnlySpan<double> dash, double x1, double y1, double x2, double y2)
@@ -335,29 +426,57 @@ internal sealed class PdfPageCanvas
 
     public void DrawImage(int imageId, double x, double y, double w, double h)
     {
+        CloseFill();
         UsedImages.Add(imageId);
         Op(Content, $"q {w} 0 0 {h} {x} {Y(y + h)} cm /Im{imageId} Do Q");
     }
 
     // skew: 0 for upright, sin(20deg) for PDFsharp-compatible italic simulation
-    public void ShowText(in PdfTextStyle style, double x, double baseline, ReadOnlySpan<char> text)
+    public void ShowText(in PdfTextStyle style, double x, double baseline, ReadOnlySpan<char> text, bool isContinued = false)
     {
-        var font = document.GetFont(style.Face);
-        UsedFonts.Add(font);
-        _ = font.Id;
-        Save();
-        SetFill(style.Color);
-        Content.Write("BT /"u8);
-        Content.WriteAscii(font.Name);
-        Content.Write((byte)' ');
-        Content.WriteNumber(style.Size);
-        Content.Write(" Tf "u8);
-        if (!style.CharacterSpacing.Equals(0d))
+        OpenFill(style.Color);
+        if ((textClip is not null) && !isTextClipOpen)
         {
-            Content.WriteNumber(style.CharacterSpacing);
-            Content.Write(" Tc "u8);
+            CloseText();
+            SetTextState(style, text.Length);
+            OpenTextClip();
         }
 
+        Content.Write(isTextOpen ? "\n"u8 : "BT "u8);
+        isTextOpen = true;
+        var font = SetTextState(style, text.Length);
+        var y = Y(baseline);
+        var left = Math.Round(x * PositionScale);
+        var bottom = Math.Round(y * PositionScale);
+        if (isContinued && IsSameLine(style, left, bottom))
+        {
+            Content.WriteNumber((left - textLeft) / style.WidthScale / PositionScale);
+            Content.Write((byte)' ');
+            Content.WriteNumber((bottom - textBottom) / PositionScale);
+            Content.Write(" Td <"u8);
+        }
+        else
+        {
+            WriteTextMatrix(style, x, y);
+        }
+
+        textDirection = style.Direction;
+        textLeft = left;
+        textBottom = bottom;
+        font.EncodeTo(text, style.Direction == TextDirection.Stacked, Content);
+        Content.Write("> Tj"u8);
+    }
+
+    private bool IsSameLine(in PdfTextStyle style, double left, double bottom) =>
+        (style.Direction == textDirection) && style.Direction switch
+        {
+            TextDirection.Horizontal => bottom.Equals(textBottom),
+            TextDirection.Stacked => left.Equals(textLeft) && style.Skew.Equals(0d),
+            _ => false
+        };
+
+    private void WriteTextMatrix(in PdfTextStyle style, double x, double y)
+    {
         switch (style.Direction)
         {
             case TextDirection.Up:
@@ -384,11 +503,55 @@ internal sealed class PdfPageCanvas
 
         Content.WriteNumber(x);
         Content.Write((byte)' ');
-        Content.WriteNumber(Y(baseline));
+        Content.WriteNumber(y);
         Content.Write(" Tm <"u8);
-        font.EncodeTo(text, style.Direction == TextDirection.Stacked, Content);
-        Content.Write("> Tj ET\n"u8);
-        Restore();
+    }
+
+    private PdfEmbeddedFont SetTextState(in PdfTextStyle style, int length)
+    {
+        if ((textState.Font is not { } font) || !ReferenceEquals(font.Font, style.Face))
+        {
+            font = document.GetFont(style.Face);
+            UsedFonts.Add(font);
+            _ = font.Id;
+            textState.Font = font;
+            textState.Size = Double.NaN;
+        }
+
+        if (!style.Size.Equals(textState.Size))
+        {
+            Content.Write((byte)'/');
+            Content.WriteAscii(font.Name);
+            Content.Write((byte)' ');
+            Content.WriteNumber(style.Size);
+            Content.Write(" Tf "u8);
+            textState.Size = style.Size;
+        }
+
+        if ((length > 1) && !style.CharacterSpacing.Equals(textState.Spacing))
+        {
+            Content.WriteNumber(style.CharacterSpacing);
+            Content.Write(" Tc "u8);
+            textState.Spacing = style.CharacterSpacing;
+        }
+
+        return font;
+    }
+
+    private void CloseText()
+    {
+        if (isTextOpen)
+        {
+            Content.Write(" ET\n"u8);
+            isTextOpen = false;
+        }
+    }
+
+    private struct TextState
+    {
+        public PdfEmbeddedFont? Font;
+        public double Size;
+        public double Spacing;
     }
 }
 
@@ -435,8 +598,12 @@ internal readonly record struct PdfColor(byte A, byte R, byte G, byte B)
 
 internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumentWriter owner)
 {
+    private const int CodeLength = 4;
+    private const int AsciiCount = 128;
+
     private readonly IFontSubset subset = font.CompactFont is { } compactFont ? new CompactFontSubset(compactFont) : new TrueTypeSubset(font);
     private readonly List<(int Width, int CodePoint)> codes = [];
+    private readonly ushort[] asciiCodes = new ushort[AsciiCount];
     private int? id;
 
     public string Name { get; } = name;
@@ -449,6 +616,8 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
 
     public void EncodeTo(ReadOnlySpan<char> text, bool isStacked, PdfByteBuffer output)
     {
+        var destination = output.GetSpan(text.Length * CodeLength);
+        var written = 0;
         foreach (var rune in text.EnumerateRunes())
         {
             if (CellFont.IsInvisible(rune.Value))
@@ -456,11 +625,42 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
                 continue;
             }
 
-            var gid = isStacked ? Font.GetVerticalGlyphId(rune.Value) : Font.GetGlyphId(rune.Value);
-            var code = subset.IncludeGlyph(gid);
-            ((ushort)code).TryFormat(output.GetSpan(4), out var written, "X4", CultureInfo.InvariantCulture);
-            output.Advance(written);
-            AddCode(code, gid, rune.Value);
+            WriteCode(isStacked ? AddGlyph(Font.GetVerticalGlyphId(rune.Value), rune.Value) : GetCode(rune.Value), destination.Slice(written, CodeLength));
+            written += CodeLength;
+        }
+
+        output.Advance(written);
+    }
+
+    private int GetCode(int codePoint)
+    {
+        if (codePoint >= AsciiCount)
+        {
+            return AddGlyph(Font.GetGlyphId(codePoint), codePoint);
+        }
+
+        if (asciiCodes[codePoint] == 0)
+        {
+            asciiCodes[codePoint] = (ushort)AddGlyph(Font.GetGlyphId(codePoint), codePoint);
+        }
+
+        return asciiCodes[codePoint];
+    }
+
+    private int AddGlyph(int glyphId, int codePoint)
+    {
+        var code = subset.IncludeGlyph(glyphId);
+        AddCode(code, glyphId, codePoint);
+        return code;
+    }
+
+    private static void WriteCode(int code, Span<byte> destination)
+    {
+        var digits = "0123456789ABCDEF"u8;
+        for (var i = destination.Length - 1; i >= 0; i--)
+        {
+            destination[i] = digits[code & 0xF];
+            code >>= 4;
         }
     }
 
@@ -550,19 +750,18 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
 
     private string BuildToUnicode()
     {
-        static string Hex(int v) => v.ToString("x4", CultureInfo.InvariantCulture);
-        static string Utf16(int cp)
+        static string Format(int code, int cp)
         {
             if (cp <= 0xFFFF)
             {
-                return Hex(cp);
+                return String.Create(CultureInfo.InvariantCulture, $"<{code:x4}> <{cp:x4}>");
             }
 
             var v = cp - 0x10000;
-            return Hex(((v >> 10) & 0x3FF) | 0xD800) + Hex(0xDC00 | (v & 0x3FF));
+            return String.Create(CultureInfo.InvariantCulture, $"<{code:x4}> <{((v >> 10) & 0x3FF) | 0xD800:x4}{0xDC00 | (v & 0x3FF):x4}>");
         }
 
-        var entries = UsedCodes().Select(static c => $"<{Hex(c.Code)}> <{Utf16(c.CodePoint)}>").ToList();
+        var entries = UsedCodes().Select(static c => Format(c.Code, c.CodePoint)).ToList();
         var sb = new StringBuilder();
         sb.Append("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
         sb.Append("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");

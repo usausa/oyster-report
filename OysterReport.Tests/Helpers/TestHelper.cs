@@ -55,13 +55,17 @@ internal static partial class TestHelper
         return bytes;
     }
 
-    public static (IReadOnlyList<PdfCellRenderInfo> Cells, IReadOnlyList<PdfImageRenderInfo> Images) ComposePage(ReportSheet sheet, PdfRenderSheetPlan sheetPlan, int pageIndex = 0)
+    public static (IReadOnlyList<PdfCellRenderInfo> Cells, IReadOnlyList<PdfImageRenderInfo> Images) ComposePage(ReportSheet sheet, PdfRenderSheetPlan sheetPlan) =>
+        ComposePage(sheet, sheetPlan, 0, static (cells, images) => (cells, images));
+
+    public static T ComposePage<T>(ReportSheet sheet, PdfRenderSheetPlan sheetPlan, int pageIndex, Func<IReadOnlyList<PdfCellRenderInfo>, IReadOnlyList<PdfImageRenderInfo>, T> selector)
     {
         var layout = sheetPlan.Layout!;
+        using var composer = new PdfPageComposer(sheet, layout, layout.TextStyles!, new ReportRenderOption());
         using var cells = new PooledList<PdfCellRenderInfo>();
         var images = new List<PdfImageRenderInfo>();
-        new PdfPageComposer(sheet, layout, layout.TextStyles!, new ReportRenderOption()).Compose(sheetPlan.Pages[pageIndex].Page, cells, images);
-        return (cells.Items.ToArray(), images);
+        composer.Compose(sheetPlan.Pages[pageIndex].Page, cells, images);
+        return selector(cells.Items.ToArray(), images);
     }
 
     public static void SavePdf(string testName, byte[] pdfBytes)

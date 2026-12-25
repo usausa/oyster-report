@@ -1,5 +1,7 @@
 namespace OysterReport.Tests.Internal;
 
+using OysterReport.Internal.Pdf;
+
 public sealed class TextBreakerTests
 {
     //--------------------------------------------------------------------------------
@@ -76,13 +78,41 @@ public sealed class TextBreakerTests
     public void BreakShouldReplaceLines()
     {
         // Arrange
-        var lines = new List<TextLine> { new(0, 1, false) };
+        using var lines = new PooledList<TextLine>();
+        lines.Add(new TextLine(0, 1, false));
 
         // Act
         TextBreaker.Break("あい", 5, null, lines);
 
         // Assert
-        Assert.Equal([new TextLine(0, 2, true)], lines);
+        Assert.Equal([new TextLine(0, 2, true)], lines.Items.ToArray());
+    }
+
+    [Theory]
+    [InlineData("あいうえお", 250, false, "あい|うえ|お$")]
+    [InlineData("あいうえお", 199, false, "あ|い|う|え|お$")]
+    [InlineData("あい   う  ", 200, false, "あい|う$")]
+    [InlineData("ab cd ef", 300, false, "ab cd|ef$")]
+    [InlineData("yyyyyyyyyy", 350, false, "yyyyyyy|yyy$")]
+    [InlineData("AVA。\tあ\n\nA", 200, false, "AVA|。\tあ$$A$")]
+    [InlineData("あ😀い", 200, true, "あ😀|い$")]
+    [InlineData("あい\n😀", 200, true, "あい$😀$")]
+    [InlineData("😀\nあい", 200, true, "😀$あい$")]
+    [InlineData("あ", 0, false, "あ$")]
+    public void BreakShouldMeasureLines(string text, int availableWidth, bool expectedMissingGlyph, string expected)
+    {
+        // Arrange: full-width letters are 100 dots wide, and the width of "y" is rounded down
+        var face = TrueTypeFont.Load(File.ReadAllBytes(TestHelper.IpaExGothicFontPath));
+        var font = new CellFont(new ReportFont(), new PdfFont(face, PrintUnits.ToPoint(100), false, false), null, PrintUnits.FullScalePercent);
+        using var lines = new PooledList<TextLine>();
+
+        // Act
+        var hasMissingGlyph = TextBreaker.Break(text, availableWidth, font, lines);
+
+        // Assert
+        Assert.Equal(expected, FormatLines(text, lines));
+        Assert.Equal(expectedMissingGlyph, hasMissingGlyph);
+        Assert.All(lines.Items.ToArray(), x => Assert.Equal(font.Measure(text.AsSpan(x.Start, x.Length)) with { HasMissingGlyph = false }, x.Extent with { HasMissingGlyph = false }));
     }
 
     //--------------------------------------------------------------------------------
@@ -105,11 +135,15 @@ public sealed class TextBreakerTests
         Assert.Equal(expected, TextBreaker.CanStretch(pair[0], pair[1]));
     }
 
-    // Every character is one dot wide, and a line ends with "|", or "$" at the end of a paragraph
+    // Every character is one dot wide
     private static string BreakText(string text, int availableWidth)
     {
-        var lines = new List<TextLine>();
+        using var lines = new PooledList<TextLine>();
         TextBreaker.Break(text, availableWidth, null, lines);
-        return String.Concat(lines.Select(x => $"{text[x.Start..x.End]}{(x.EndsParagraph ? '$' : '|')}"));
+        return FormatLines(text, lines);
     }
+
+    // A line ends with "|", or "$" at the end of a paragraph
+    private static string FormatLines(string text, PooledList<TextLine> lines) =>
+        String.Concat(lines.Items.ToArray().Select(x => $"{text[x.Start..x.End]}{(x.EndsParagraph ? '$' : '|')}"));
 }

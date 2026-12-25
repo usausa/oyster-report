@@ -49,7 +49,7 @@ internal static class PdfGenerator
         {
             var sheetPlan = context.SheetPlans[sheetIndex];
             var sourceSheet = context.Workbook.Sheets[sheetIndex];
-            var composer = sheetPlan.Layout is { TextStyles: { } textStyles } layout ? new PdfPageComposer(sourceSheet, layout, textStyles, options) : null;
+            using var composer = CreateComposer(sourceSheet, sheetPlan, options);
             var missingGlyphs = new Dictionary<TrueTypeFont, SortedSet<int>>();
             var clippedTexts = options.OnRenderWarning is null ? null : new Dictionary<ReportCell, (CellText Text, TextBox Frame)>();
             foreach (var pagePlan in sheetPlan.Pages)
@@ -102,6 +102,9 @@ internal static class PdfGenerator
         writer.Close();
         ReportEmbeddingRestrictions(writer.Fonts, options);
     }
+
+    private static PdfPageComposer? CreateComposer(ReportSheet sheet, PdfRenderSheetPlan sheetPlan, ReportRenderOption renderOption) =>
+        sheetPlan.Layout is { TextStyles: { } styles } layout ? new PdfPageComposer(sheet, layout, styles, renderOption) : null;
 
     //--------------------------------------------------------------------------------
     // Warnings
@@ -309,14 +312,16 @@ internal static class PdfGenerator
         if (renderCell.TextClip is { } clip)
         {
             var bounds = ToPoints(clip, renderCell, pointsPerDot);
-            page.Save();
-            page.ClipRect(bounds.X, bounds.Y, Math.Max(0d, bounds.Width), Math.Max(0d, bounds.Height));
+            page.BeginTextClip(bounds with { Width = Math.Max(0d, bounds.Width), Height = Math.Max(0d, bounds.Height) });
         }
 
         var style = new PdfTextStyle(font.Face, font.PixelSize * pointsPerDot, color, font.SimulateItalic ? PdfFont.ItalicSkew : 0d);
+        var isSpread = renderCell.Cell.Style.Alignment is { Direction: TextDirection.Stacked } or { Horizontal: HorizontalAlignment.Justify or HorizontalAlignment.Distributed };
+        var isContinued = false;
         foreach (ref readonly var run in text.Runs)
         {
-            if ((run.Length == 0) || ((renderCell.TextClip is { } frame) && !frame.Intersects(text.GetBounds(run))))
+            var characters = text.Text.AsSpan(run.Start, run.Length);
+            if (characters.IsWhiteSpace() || ((renderCell.TextClip is { } frame) && !frame.Intersects(text.GetBounds(run))))
             {
                 continue;
             }
@@ -324,14 +329,15 @@ internal static class PdfGenerator
             var direction = text.GetDirection(run);
             var widthScale = direction is TextDirection.Up or TextDirection.Down ? 1d : font.WidthScale;
             style = style with { Direction = direction, CharacterSpacing = run.Spacing * pointsPerDot / widthScale, WidthScale = widthScale };
-            var characters = text.Text.AsSpan(run.Start, run.Length);
             var x = (renderCell.TextLeft + run.X) * pointsPerDot;
             var y = (renderCell.TextTop + run.Y) * pointsPerDot;
-            page.ShowText(style, x, y, characters);
+            page.ShowText(style, x, y, characters, isContinued);
             if (font.SimulateBold)
             {
-                page.ShowText(style, x + BoldSimulationOffset, y, characters);
+                page.ShowText(style, x + BoldSimulationOffset, y, characters, isContinued);
             }
+
+            isContinued = isSpread;
         }
 
         foreach (var rule in text.Rules)
@@ -342,7 +348,7 @@ internal static class PdfGenerator
 
         if (renderCell.TextClip is not null)
         {
-            page.Restore();
+            page.EndTextClip();
         }
     }
 

@@ -40,6 +40,29 @@ public sealed class PooledListTests
     }
 
     [Fact]
+    public void PooledListShouldKeepRangeWhenItGrows()
+    {
+        // Arrange
+        using var list = new PooledList<int>();
+        list.Add(1);
+        list.Add(2);
+        list.Add(3);
+
+        // Act
+        var range = list.GetRange(1);
+        for (var i = 0; i < 1000; i++)
+        {
+            list.Add(i);
+        }
+
+        list[2] = 4;
+
+        // Assert
+        Assert.Equal([2, 4], range.Items.ToArray());
+        Assert.Equal(1003, list.Count);
+    }
+
+    [Fact]
     public void PooledListShouldBeEmptyAfterDispose()
     {
         // Arrange

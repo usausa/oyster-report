@@ -37,6 +37,27 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
+    [InlineData(90, "あい↑@885,263 う↑@1805,263")]
+    [InlineData(-90, "あい↓@27,79 う↓@947,171")]
+    [InlineData(255, "あ@415,151 い@415,253 う@1335,253")]
+    public void TextRotationShouldPlaceTextOfEachCell(int rotation, string expected)
+    {
+        // Arrange
+        using var stream = CreateTextWorkbook(cell =>
+        {
+            cell.Value = "あい";
+            cell.CellRight().Value = "う";
+            cell.Worksheet.Range("A1:B1").Style.Alignment.TextRotation = rotation;
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf($"{nameof(TextRotationShouldPlaceTextOfEachCell)}_{rotation}", stream);
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetTextPositions(pdfBytes));
+    }
+
+    [Theory]
     [InlineData(90, 6d, "あ", "あ↑@55,61")]
     [InlineData(90, 28d, "あ", "あ↑@238,267")]
     [InlineData(-90, 28d, "あ", "あ↓@63,34")]

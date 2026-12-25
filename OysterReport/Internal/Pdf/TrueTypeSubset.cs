@@ -89,7 +89,11 @@ internal sealed class TrueTypeSubset(TrueTypeFont font) : IFontSubset
             BinaryPrimitives.WriteUInt32BigEndian(loca.AsSpan(i * 4), offsets[i]);
         }
 
-        var glyf = glyfParts.SelectMany(static x => x).ToArray();
+        var glyf = new byte[offset];
+        for (var i = 0; i < glyfParts.Count; i++)
+        {
+            glyfParts[i].CopyTo(glyf, offsets[i]);
+        }
 
         // tables required by PDF spec: head, hhea, loca, maxp, cvt, prep, glyf, hmtx, fpgm
         var outTables = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
@@ -157,15 +161,15 @@ internal sealed class TrueTypeSubset(TrueTypeFont font) : IFontSubset
     private static uint CheckSum(ReadOnlySpan<byte> d)
     {
         uint sum = 0;
-        for (var i = 0; i < d.Length; i += 4)
+        while (d.Length >= sizeof(uint))
         {
-            uint v = 0;
-            for (var j = 0; j < 4; j++)
-            {
-                v = (v << 8) | (i + j < d.Length ? d[i + j] : 0u);
-            }
+            sum += BinaryPrimitives.ReadUInt32BigEndian(d);
+            d = d[sizeof(uint)..];
+        }
 
-            sum += v;
+        for (var i = 0; i < d.Length; i++)
+        {
+            sum += (uint)d[i] << (24 - (8 * i));
         }
 
         return sum;

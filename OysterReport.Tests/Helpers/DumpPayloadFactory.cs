@@ -70,10 +70,8 @@ internal static class DumpPayloadFactory
         {
             sheetPlan.SheetName,
             sheetPlan.FileName,
-            Pages = sheetPlan.Pages.Select((page, i) =>
-            {
-                var (cells, images) = TestHelper.ComposePage(sheet, sheetPlan, i);
-                return new
+            Pages = sheetPlan.Pages.Select((page, i) => TestHelper.ComposePage(sheet, sheetPlan, i, (cells, images) => JsonSerializer.SerializeToNode(
+                new
                 {
                     page.PageNumber,
                     page.TotalPages,
@@ -83,8 +81,8 @@ internal static class DumpPayloadFactory
                     page.HeaderFooter,
                     Cells = cells,
                     Images = images
-                };
-            })
+                },
+                SerializerOptions)))
         };
 
     private sealed class CellTextConverter : JsonConverter<CellText>
@@ -92,6 +90,6 @@ internal static class DumpPayloadFactory
         public override CellText Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
 
         public override void Write(Utf8JsonWriter writer, CellText value, JsonSerializerOptions options) =>
-            JsonSerializer.Serialize(writer, new { value.Text, value.Direction, Runs = value.Runs.ToArray(), value.Rules, value.HasHiddenLine }, options);
+            JsonSerializer.Serialize(writer, new { value.Text, value.Direction, Runs = value.Runs.ToArray(), Rules = value.Rules.ToArray(), value.HasHiddenLine }, options);
     }
 }

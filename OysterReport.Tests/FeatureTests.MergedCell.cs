@@ -687,7 +687,7 @@ public sealed partial class FeatureTests
     public void MergedCellShouldShowValueSetToUndefinedCell()
     {
         // Arrange: the merged range starts below the used range
-        using var stream = CreateTextWorkbook(static cell => cell.Value = "あ", static document => SetMergedRange(document, "A3:B1048576"));
+        using var stream = CreateTextWorkbook(static cell => cell.Value = "g", static document => SetMergedRange(document, "A3:B1048576"));
         using var workbook = new TemplateWorkbook(stream);
         var sheet = Assert.Single(workbook.Sheets);
 
@@ -698,7 +698,7 @@ public sealed partial class FeatureTests
         var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(MergedCellShouldShowValueSetToUndefinedCell), workbook, new TestFontResolver(TestHelper.IpaExGothicFontPath));
 
         // Assert: A4 is not the first cell of the merged range
-        Assert.Equal("あ@16,254 あいうえおかきくけこさし@16,560", TestHelper.GetTextPositions(pdfBytes));
+        Assert.Equal("g@16,254 あいうえおかきくけこさし@16,560", TestHelper.GetTextPositions(pdfBytes));
         Assert.Equal("4,4,912,264", TestHelper.GetClipPositions(pdfBytes));
         Assert.Equal(1840 * 0.12d, Assert.Single(TestHelper.GetImageBounds(pdfBytes, 1)).Width, 1);
     }

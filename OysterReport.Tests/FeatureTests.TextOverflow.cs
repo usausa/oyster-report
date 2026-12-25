@@ -336,14 +336,14 @@ public sealed partial class FeatureTests
     [InlineData(XLAlignmentHorizontalValues.Justify, null, "1384,4,682,264")]
     public void TextOverflowShouldBeCutAtNextValue(XLAlignmentHorizontalValues horizontal, string? address, string expected)
     {
-        // Arrange: the text of C1 is as wide as two columns of 690 dots, and a merged cell stops the text even if it is empty
+        // Arrange: the text of C1 is wider than two columns of 690 dots, and a merged cell stops the text even if it is empty
         using var stream = CreateTextWorkbook(
             cell =>
             {
                 var sheet = cell.Worksheet;
                 sheet.Cell("B1").Style.Fill.BackgroundColor = XLColor.Red;
                 sheet.Cell("D1").Style.Fill.BackgroundColor = XLColor.Red;
-                sheet.Cell("C1").Value = "あいうえおかきくけこさしすせそ";
+                sheet.Cell("C1").Value = "あいうえおかきくけこさしすせそg";
                 sheet.Cell("C1").Style.Alignment.Horizontal = horizontal;
                 if (address?.Contains(':', StringComparison.Ordinal) == true)
                 {
@@ -351,7 +351,7 @@ public sealed partial class FeatureTests
                 }
                 else if (address is not null)
                 {
-                    sheet.Cell(address).Value = "た";
+                    sheet.Cell(address).Value = "g";
                 }
             },
             columnWidth: 15d);
@@ -361,6 +361,52 @@ public sealed partial class FeatureTests
 
         // Assert
         Assert.Equal(expected, TestHelper.GetClipPositions(pdfBytes));
+    }
+
+    [Theory]
+    [InlineData("あ", false, false, false, false, "")]
+    [InlineData("g", false, false, false, false, "4,4,912,264")]
+    [InlineData("あ", true, false, false, false, "4,4,912,264")]
+    [InlineData("あ", false, true, false, false, "4,4,912,264")]
+    [InlineData("あ", false, false, true, false, "4,4,912,264")]
+    [InlineData("あ", false, false, false, true, "")]
+    public void TextOverflowShouldNotClipLettersInsideCell(string text, bool isBold, bool isItalic, bool isUnderlined, bool isStrikethrough, string expected)
+    {
+        // Arrange: the line is taller than the letters, and the underline is below the cell
+        using var stream = CreateTextWorkbook(cell =>
+        {
+            cell.Value = text;
+            cell.Style.Font.Bold = isBold;
+            cell.Style.Font.Italic = isItalic;
+            cell.Style.Font.Underline = isUnderlined ? XLFontUnderlineValues.Single : XLFontUnderlineValues.None;
+            cell.Style.Font.Strikethrough = isStrikethrough;
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf($"{nameof(TextOverflowShouldNotClipLettersInsideCell)}_{text}_{isBold}_{isItalic}_{isUnderlined}_{isStrikethrough}", stream);
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetClipPositions(pdfBytes));
+    }
+
+    [Fact]
+    public void TextOverflowShouldHideLettersInVeryNarrowCell()
+    {
+        // Arrange: the cell is six dots wide, and the space on each side is four dots
+        using var stream = CreateTextWorkbook(
+            static cell =>
+            {
+                cell.Value = "あ";
+                cell.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+                cell.CellRight().Value = "い";
+            },
+            static document => SetColumns(document, 0.125d, 20d));
+
+        // Act
+        var pdfBytes = GenerateTextPdf(nameof(TextOverflowShouldHideLettersInVeryNarrowCell), stream);
+
+        // Assert
+        Assert.Equal("4,4,0,264", TestHelper.GetClipPositions(pdfBytes));
     }
 
     [Theory]
@@ -405,7 +451,7 @@ public sealed partial class FeatureTests
         using var stream = CreateTextWorkbook(
             cell =>
             {
-                cell.Value = "あ";
+                cell.Value = "g";
                 cell.Style.Alignment.Horizontal = horizontal;
             },
             static document =>
@@ -435,10 +481,10 @@ public sealed partial class FeatureTests
             {
                 var sheet = cell.Worksheet;
                 sheet.Cell("D1").Value = "あいうえおかきくけこさしすせそたちつてとなにぬねの";
-                sheet.Cell("E2").Value = "あ";
+                sheet.Cell("E2").Value = "g";
                 if (address is not null)
                 {
-                    sheet.Cell(address).Value = "い";
+                    sheet.Cell(address).Value = "g";
                 }
             },
             static document => SetColumns(document, 20d, 20d, 20d, 20d, 20d, 20d, 20d));
@@ -459,7 +505,7 @@ public sealed partial class FeatureTests
         // Arrange: the text is wider than A1
         using var stream = CreateTextWorkbook(cell =>
         {
-            cell.Value = "あいうえおかきくけこさ";
+            cell.Value = "あいうえおかきくけこg";
             cell.Style.NumberFormat.Format = format;
         });
 
@@ -622,7 +668,7 @@ public sealed partial class FeatureTests
                 sheet.Cell("D1").Value = "あいうえおかきくけこさしすせそたちつて";
                 sheet.Cell("D1").Style.Alignment.WrapText = isWrapped;
                 sheet.Range("D1:E1").Style.Alignment.Horizontal = XLAlignmentHorizontalValues.CenterContinuous;
-                sheet.Cell("E2").Value = "と";
+                sheet.Cell("E2").Value = "g";
             },
             static document => SetColumns(document, 20d, 20d, 20d, 20d, 20d, 20d));
 
@@ -725,15 +771,15 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData(null, "あいう@1706,254", "4,4,3672,264")]
-    [InlineData("Report!$A$1:$B$1", "あいう@1706,254", "4,4,1840,264")]
+    [InlineData(null, "あいg@1726,254", "4,4,3672,264")]
+    [InlineData("Report!$A$1:$B$1", "あいg@1726,254", "4,4,1840,264")]
     public void TextOverflowShouldKeepPlaceOfTextCenteredAcrossCellsOutsidePrintArea(string? printArea, string expected, string expectedClip)
     {
         // Arrange: the text is centered in A1:D1
         using var stream = CreateTextWorkbook(
             static cell =>
             {
-                cell.Value = "あいう";
+                cell.Value = "あいg";
                 cell.Worksheet.Range("A1:D1").Style.Alignment.Horizontal = XLAlignmentHorizontalValues.CenterContinuous;
             },
             document =>

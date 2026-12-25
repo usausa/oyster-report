@@ -20,7 +20,6 @@ internal sealed class CellFont
     private const double TypicalInkDescent = 0.07d;
 
     private readonly uint unitsPerEm;
-    private readonly int fullWidth;
     private readonly int boldAdvance;
 
     public TrueTypeFont Face { get; }
@@ -32,6 +31,8 @@ internal sealed class CellFont
     public bool SimulateItalic { get; }
 
     public int PixelSize { get; }
+
+    public int FullWidth { get; }
 
     public int Padding { get; }
 
@@ -57,11 +58,13 @@ internal sealed class CellFont
 
     public int LineLow { get; }
 
-    public double WidthScale => (double)fullWidth / PixelSize;
+    public double WidthScale => (double)FullWidth / PixelSize;
 
     public UnderlineStyle Underline { get; }
 
     public bool Strikeout { get; }
+
+    public bool HasRule => (Underline != UnderlineStyle.None) || Strikeout;
 
     public bool IsAccounting => Underline is UnderlineStyle.SingleAccounting or UnderlineStyle.DoubleAccounting;
 
@@ -87,7 +90,7 @@ internal sealed class CellFont
         RotatedAscent = design.MeasureRotatedAscent(PixelSize);
         unitsPerEm = (uint)Face.UnitsPerEm;
         boldAdvance = SimulateBold ? 1 : 0;
-        fullWidth = Face.IsMonospaced ? (PixelSize + 1) / 2 * 2 : PixelSize;
+        FullWidth = Face.IsMonospaced ? (PixelSize + 1) / 2 * 2 : PixelSize;
 
         Underline = source.Underline;
         Strikeout = source.Strikeout;
@@ -123,14 +126,35 @@ internal sealed class CellFont
     public int MeasureCharacter(int codePoint) =>
         IsInvisible(codePoint) ? 0 : ToDots(Face.GetAdvanceWidth(Face.GetGlyphId(codePoint))) + boldAdvance;
 
+    public bool IsFullWidth(char value) =>
+        !IsInvisible(value) && (Face.GetAdvanceWidth(Face.GetGlyphId(value)) == unitsPerEm);
+
     public int MeasureRotatedCharacter(int codePoint) =>
         IsInvisible(codePoint) ? 0 : ToRotatedDots(Face.GetAdvanceWidth(Face.GetGlyphId(codePoint))) + boldAdvance;
 
     public bool TryMeasureVertical(int codePoint, out double height)
     {
         var glyphId = Face.GetVerticalGlyphId(codePoint);
-        height = (double)Face.GetAdvanceHeight(glyphId) * fullWidth / unitsPerEm;
-        return glyphId != Face.GetGlyphId(codePoint);
+        var hasForm = glyphId != Face.GetGlyphId(codePoint);
+        height = hasForm ? (double)Face.GetAdvanceHeight(glyphId) * FullWidth / unitsPerEm : 0d;
+        return hasForm;
+    }
+
+    public bool FitsInk(ReadOnlySpan<char> text, TextBox room)
+    {
+        var horizontal = (double)unitsPerEm / FullWidth;
+        var vertical = (double)unitsPerEm / PixelSize;
+        room = new TextBox(room.Left * horizontal, room.Top * vertical, room.Right * horizontal, room.Bottom * vertical);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var glyphId = Face.GetGlyphId(rune.Value);
+            if (!IsInvisible(rune.Value) && Face.TryGetGlyphBounds(glyphId, out var bounds) && !room.Contains(bounds with { Right = bounds.Right - Face.GetAdvanceWidth(glyphId) }))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public bool TryMeasureInk(Rune rune, bool isStacked, out TextBox ink)
@@ -143,9 +167,22 @@ internal sealed class CellFont
         }
 
         var hasOutline = Face.TryGetGlyphBounds(isStacked ? Face.GetVerticalGlyphId(rune.Value) : Face.GetGlyphId(rune.Value), out var bounds);
-        var scale = (double)fullWidth / unitsPerEm;
+        var scale = (double)FullWidth / unitsPerEm;
         ink = new TextBox(bounds.Left * scale, bounds.Top * scale, bounds.Right * scale, bounds.Bottom * scale);
         return hasOutline && !IsInvisible(rune.Value);
+    }
+
+    public bool HasMissingGlyph(ReadOnlySpan<char> text)
+    {
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (!IsInvisible(rune.Value) && !Face.HasGlyph(rune.Value))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public TextExtent Measure(ReadOnlySpan<char> text) => Measure(text, false);
@@ -172,13 +209,50 @@ internal sealed class CellFont
             count++;
         }
 
-        width += boldAdvance * count;
-        var rest = width - ((double)units * (isRotated ? PixelSize : fullWidth) / unitsPerEm);
+        return CreateExtent(width + (boldAdvance * count), units, count, isRotated ? PixelSize : FullWidth, hasMissingGlyph);
+    }
+
+    public TextExtent MeasureLine(ReadOnlySpan<char> text, int availableWidth, out int length)
+    {
+        var width = 0;
+        var units = 0L;
+        var count = 0;
+        var hasMissingGlyph = false;
+        length = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var advance = 0;
+            var next = width;
+            if (!IsInvisible(rune.Value))
+            {
+                hasMissingGlyph |= !Face.TryGetGlyphId(rune.Value, out var glyphId);
+                advance = Face.GetAdvanceWidth(glyphId);
+                next += ToDots(advance) + boldAdvance;
+                count++;
+            }
+
+            if ((next > availableWidth) && !TextBreaker.IsSpace(text[length]))
+            {
+                count -= IsInvisible(rune.Value) ? 0 : 1;
+                break;
+            }
+
+            width = next;
+            units += advance;
+            length += rune.Utf16SequenceLength;
+        }
+
+        return CreateExtent(width, units, count, FullWidth, hasMissingGlyph);
+    }
+
+    private TextExtent CreateExtent(int width, long units, int count, int size, bool hasMissingGlyph)
+    {
+        var rest = width - ((double)units * size / unitsPerEm);
         return new TextExtent(width, Math.Abs(rest) < SpacingTolerance ? 0d : rest / count, hasMissingGlyph);
     }
 
     private int ToDots(int advance) =>
-        advance == unitsPerEm ? fullWidth : (int)(((2u * (uint)advance * (uint)PixelSize) + unitsPerEm) / (2u * unitsPerEm));
+        advance == unitsPerEm ? FullWidth : (int)(((2u * (uint)advance * (uint)PixelSize) + unitsPerEm) / (2u * unitsPerEm));
 
     private int ToRotatedDots(int advance)
     {

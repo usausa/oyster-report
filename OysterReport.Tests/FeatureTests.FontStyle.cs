@@ -188,6 +188,24 @@ public sealed partial class FeatureTests
         Assert.Equal(expected, TestHelper.GetRectPositions(pdfBytes, (0d, 0d, 0d)));
     }
 
+    [Fact]
+    public void FontStyleShouldPlaceUnderlineOfEachCell()
+    {
+        // Arrange
+        using var stream = CreateTextWorkbook(static cell =>
+        {
+            cell.Value = "あ";
+            cell.CellRight().Value = "いう";
+            cell.Worksheet.Range("A1:B1").Style.Font.Underline = XLFontUnderlineValues.Single;
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf(nameof(FontStyleShouldPlaceUnderlineOfEachCell), stream);
+
+        // Assert
+        Assert.Equal("16,265,92,5 936,265,184,5", TestHelper.GetRectPositions(pdfBytes, (0d, 0d, 0d)));
+    }
+
     [Theory]
     [InlineData(0, "あ@16,254 い@109,254 あ@18.9,254 い@111.9,254")]
     [InlineData(90, "あ@885,263 い@885,170 あ@887.9,263 い@887.9,170")]

@@ -140,7 +140,9 @@ internal sealed class PdfByteBuffer : IBufferWriter<byte>, IDisposable
 
 internal static class PdfNumberFormatter
 {
-    private const double Scale = 10000d;
+    private const int DecimalDigits = 4;
+
+    private const uint Scale = 10000;
 
     private const double FastPathLimit = 100000d;
 
@@ -171,7 +173,7 @@ internal static class PdfNumberFormatter
             return false;
         }
 
-        var units = (long)floor + (fraction > 0.5d ? 1 : 0);
+        var units = (uint)(int)floor + (fraction > 0.5d ? 1u : 0u);
         if (units == 0)
         {
             // "-0" handling is left to the BCL
@@ -185,23 +187,45 @@ internal static class PdfNumberFormatter
             destination[position++] = (byte)'-';
         }
 
-        var integer = units / (long)Scale;
-        var decimals = (int)(units - (integer * (long)Scale));
-        integer.TryFormat(destination[position..], out var count, default, CultureInfo.InvariantCulture);
-        position += count;
+        var (integer, decimals) = Math.DivRem(units, Scale);
+        position = WriteDigits(integer, CountDigits(integer), destination, position);
         if (decimals != 0)
         {
-            destination[position++] = (byte)'.';
-            decimals.TryFormat(destination[position..], out count, "D4", CultureInfo.InvariantCulture);
-            position += count;
-            while (destination[position - 1] == (byte)'0')
+            var count = DecimalDigits;
+            while (decimals % 10 == 0)
             {
-                position--;
+                decimals /= 10;
+                count--;
             }
+
+            destination[position++] = (byte)'.';
+            position = WriteDigits(decimals, count, destination, position);
         }
 
         written = position;
         return true;
+    }
+
+    private static int CountDigits(uint value) => value switch
+    {
+        < 10 => 1,
+        < 100 => 2,
+        < 1000 => 3,
+        < 10000 => 4,
+        < 100000 => 5,
+        _ => 6
+    };
+
+    private static int WriteDigits(uint value, int count, Span<byte> destination, int position)
+    {
+        var end = position + count;
+        for (var i = end - 1; i >= position; i--)
+        {
+            (value, var digit) = Math.DivRem(value, 10u);
+            destination[i] = (byte)('0' + digit);
+        }
+
+        return end;
     }
 }
 

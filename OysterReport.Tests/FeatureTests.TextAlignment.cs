@@ -150,8 +150,9 @@ public sealed partial class FeatureTests
         // Act
         var pdfBytes = GenerateTextPdf($"{nameof(TextAlignmentShouldRepeatTextUntilEndOfCell)}_{columnWidth}", stream);
 
-        // Assert
+        // Assert: the text is written at once
         Assert.Equal(expected, TestHelper.GetTextPositions(pdfBytes));
+        Assert.Single(TestHelper.GetOperators(pdfBytes, 1), "Tj");
     }
 
     [Theory]
@@ -247,6 +248,70 @@ public sealed partial class FeatureTests
         // Assert
         Assert.Equal(expected, TestHelper.GetTextPositions(pdfBytes));
     }
+
+    [Theory]
+    [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "あ@16,170 い@282,170 う@548,170 え@814,170", "q rg BT Tf Tc Tm Tj ET Q")]
+    [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, false, true, false, "あ@16,170 い@282,170 う@548,170 え@814,170", "q rg BT Tf Tm Tj Td Tj Td Tj Td Tj ET re f re f re f re f Q")]
+    [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, false, false, true, "あ@16,170 い@282,170 う@548,170 え@814,170", "q rg BT Tf Tm Tj Td Tj Td Tj Td Tj ET re f re f re f re f Q")]
+    [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, true, false, false, "あ@16,170 い@281.7,170 う@547.3,170 え@813,170 あ@18.9,170 い@284.6,170 う@550.2,170 え@815.9,170", "q rg BT Tf Tc Tm Tj Tm Tj ET Q")]
+    [InlineData("あいAうえ", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "あ@16,170 い@223.8,170 A@431.5,170 う@606.2,170 え@814,170", "q rg BT Tf Tc Tm Tj Td Tj Td Tj ET Q")]
+    [InlineData("あ　い、う", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "あ@16,170 い@343.3,170 、@578.7,170 う@814,170", "q rg BT Tf Tm Tj Tc Td Tj ET Q")]
+    [InlineData("AB CD", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "A@16,170 B@74.6,170 C@769,170 D@835.7,170", "q rg BT Tf Tm Tj Td Tj ET Q")]
+    [InlineData("あいうえAかきくけこさし", XLAlignmentHorizontalValues.Justify, 0, false, false, false, "あ@16,85 い@108.3,85 う@200.7,85 え@293,85 A@385.3,85 か@444.7,85 き@537,85 く@629.3,85 け@721.7,85 こ@814,85 さ@16,255 し@108,255", "q rg BT Tf Tc Tm Tj Td Tj Td Tj Tc Tm Tj ET Q")]
+    [InlineData("あいう", XLAlignmentHorizontalValues.Distributed, 90, false, false, false, "あ@97,263 い@97,108 う@885,185", "q rg BT Tf Tm Tj Tm Tj Tm Tj ET Q")]
+    [InlineData("あい", XLAlignmentHorizontalValues.General, 255, false, false, false, "あ@415,85 い@415,255", "q rg Tf q re W n BT Tm Tj Td Tj ET Q Q")]
+    [InlineData("あｰ", XLAlignmentHorizontalValues.General, 255, false, false, false, "あ@415,85 ｰ@426,209", "q rg BT Tf Tm Tj Tm Tj ET Q")]
+    public void TextAlignmentShouldWriteStretchedLettersTogether(string text, XLAlignmentHorizontalValues horizontal, int rotation, bool isBold, bool isUnderlined, bool isStrikethrough, string expected, string expectedOperators)
+    {
+        // Arrange
+        using var stream = CreateTextWorkbook(cell =>
+        {
+            cell.Value = text;
+            cell.Style.Font.Bold = isBold;
+            cell.Style.Font.Underline = isUnderlined ? XLFontUnderlineValues.Single : XLFontUnderlineValues.None;
+            cell.Style.Font.Strikethrough = isStrikethrough;
+            cell.Style.Alignment.Horizontal = horizontal;
+            cell.Style.Alignment.Vertical = XLAlignmentVerticalValues.Distributed;
+            cell.Style.Alignment.TextRotation = rotation;
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf($"{nameof(TextAlignmentShouldWriteStretchedLettersTogether)}_{text}_{horizontal}_{rotation}_{isBold}_{isUnderlined}_{isStrikethrough}", stream);
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetLetterPositions(pdfBytes));
+        Assert.Equal(expectedOperators, GetContentOperators(pdfBytes));
+    }
+
+    [Theory]
+    [InlineData(" ", "@", false, "")]
+    [InlineData("　", "@", true, "q rg q re W n re f Q Q")]
+    [InlineData("あ\n \nい", "@", false, "q rg Tf q re W n BT Tm Tj Tm Tj ET Q Q")]
+    [InlineData(1d, "_(_)", false, "")]
+    [InlineData(1d, "_(\"$\"* #,##0_)", false, "q rg BT Tf Tm Tj Tm Tj ET Q")]
+    [InlineData(1d, "\"$\"* #,##0", true, "q rg Tf q re W n BT Tm Tj Tm Tj ET re f Q Q")]
+    [InlineData(1d, "\"あ\"*-0", false, "q rg BT Tf Tm Tj Tc Tm Tj Tm Tj ET Q")]
+    public void TextAlignmentShouldWriteOnlyVisibleLetters(object value, string format, bool isUnderlined, string expected)
+    {
+        // Arrange
+        using var stream = CreateTextWorkbook(cell =>
+        {
+            cell.Value = XLCellValue.FromObject(value, CultureInfo.InvariantCulture);
+            cell.Style.NumberFormat.Format = format;
+            cell.Style.Font.Underline = isUnderlined ? XLFontUnderlineValues.Single : XLFontUnderlineValues.None;
+            cell.Style.Alignment.WrapText = value is string { Length: > 1 };
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf($"{nameof(TextAlignmentShouldWriteOnlyVisibleLetters)}_{format.Length}_{isUnderlined}", stream);
+
+        // Assert
+        Assert.Equal(expected, GetContentOperators(pdfBytes));
+    }
+
+    // The first five operators fill the page
+    private static string GetContentOperators(byte[] pdfBytes) =>
+        String.Join(' ', TestHelper.GetOperators(pdfBytes, 1).Skip(5));
 
     [Theory]
     [InlineData(false, false, false, "あいう@326,254")]
@@ -635,23 +700,25 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData(0, "あ@14,254 い@94,254 う@174,254")]
-    [InlineData(90, "あ@889,265 い@889,186 う@889,107")]
-    [InlineData(-90, "あ@23,25 い@23,104 う@23,183")]
-    public void TextAlignmentShouldWidenLettersOfMonospacedFont(int rotation, string expected)
+    [InlineData(XLAlignmentHorizontalValues.General, 0, "あ@14,254 い@94,254 う@174,254")]
+    [InlineData(XLAlignmentHorizontalValues.General, 90, "あ@889,265 い@889,186 う@889,107")]
+    [InlineData(XLAlignmentHorizontalValues.General, -90, "あ@23,25 い@23,104 う@23,183")]
+    [InlineData(XLAlignmentHorizontalValues.Distributed, 0, "あ@14,254 い@421,254 う@828,254")]
+    public void TextAlignmentShouldWidenLettersOfMonospacedFont(XLAlignmentHorizontalValues horizontal, int rotation, string expected)
     {
         // Arrange: the size is 79 dots, and full-width letters of a monospaced font have an even width unless they are rotated
         using var stream = CreateTextWorkbook(cell =>
         {
             cell.Value = "あいう";
             cell.Style.Font.FontSize = 9.5d;
+            cell.Style.Alignment.Horizontal = horizontal;
             cell.Style.Alignment.TextRotation = rotation;
         });
         var font = File.ReadAllBytes(TestHelper.IpaExGothicFontPath);
         TestHelper.FindFontTable(font, "OS/2")[35] = 9;
 
         // Act
-        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(TextAlignmentShouldWidenLettersOfMonospacedFont)}_{rotation}", stream, new TestFontResolver(font));
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(TextAlignmentShouldWidenLettersOfMonospacedFont)}_{horizontal}_{rotation}", stream, new TestFontResolver(font));
 
         // Assert
         Assert.Equal(expected, TestHelper.GetLetterPositions(pdfBytes));

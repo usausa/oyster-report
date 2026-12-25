@@ -30,8 +30,8 @@ internal sealed class CellText
 {
     private const double HiddenInkTolerance = 0.05d;
 
-    private readonly CellTextRun run;
-    private readonly CellTextRun[]? runs;
+    private readonly PooledRange<CellTextRun> runs;
+    private readonly PooledRange<TextBox> rules;
 
     public CellFont Font { get; }
 
@@ -43,8 +43,6 @@ internal sealed class CellText
 
     public int Height { get; init; }
 
-    public TextBox[] Rules { get; init; } = [];
-
     public bool OverflowsLeft { get; init; }
 
     public bool OverflowsRight { get; init; }
@@ -53,21 +51,17 @@ internal sealed class CellText
 
     public bool HasMissingGlyph { get; init; }
 
-    public ReadOnlySpan<CellTextRun> Runs => runs ?? new ReadOnlySpan<CellTextRun>(in run);
+    public ReadOnlySpan<CellTextRun> Runs => runs.Items;
 
-    public CellText(CellFont font, string text, TextDirection direction, List<CellTextRun> runs)
+    public ReadOnlySpan<TextBox> Rules => rules.Items;
+
+    public CellText(CellFont font, string text, TextDirection direction, PooledRange<CellTextRun> runs, PooledRange<TextBox> rules)
     {
         Font = font;
         Text = text;
         Direction = direction;
-        if (runs.Count == 1)
-        {
-            run = runs[0];
-        }
-        else
-        {
-            this.runs = [.. runs];
-        }
+        this.runs = runs;
+        this.rules = rules;
     }
 
     public TextDirection GetDirection(in CellTextRun value) =>
@@ -99,6 +93,38 @@ internal sealed class CellText
             _ => box.Offset(value.X, value.Y)
         };
 
+    public bool FitsInk(TextBox frame)
+    {
+        if ((Direction != TextDirection.Horizontal) || Font.SimulateBold || Font.SimulateItalic || Font.Face.IsCompactFont)
+        {
+            return false;
+        }
+
+        foreach (ref readonly var value in Runs)
+        {
+            if (frame.Contains(GetBounds(value)))
+            {
+                continue;
+            }
+
+            var room = new TextBox(frame.Left - value.X, frame.Top - value.Y, frame.Right - value.X - value.Width, frame.Bottom - value.Y);
+            if (!Font.FitsInk(Text.AsSpan(value.Start, value.Length), room))
+            {
+                return false;
+            }
+        }
+
+        foreach (var rule in Rules)
+        {
+            if (!frame.Contains(rule))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public bool HasHiddenInk(TextBox frame)
     {
         var tolerance = HiddenInkTolerance * Font.PixelSize;
@@ -106,15 +132,17 @@ internal sealed class CellText
         foreach (ref readonly var value in Runs)
         {
             var direction = GetDirection(value);
+            var text = Text.AsSpan(value.Start, value.Length);
+            var gap = value.Length > 1 ? (value.Width - Font.Measure(text).Width) / (value.Length - 1) : 0d;
             var x = 0d;
-            foreach (var rune in Text.AsSpan(value.Start, value.Length).EnumerateRunes())
+            foreach (var rune in text.EnumerateRunes())
             {
                 if (Font.TryMeasureInk(rune, direction == TextDirection.Stacked, out var ink) && !frame.Contains(Place(ink.Offset(x, 0d), value, direction)))
                 {
                     return true;
                 }
 
-                x += direction == TextDirection.Horizontal ? Font.MeasureCharacter(rune.Value) : Font.MeasureRotatedCharacter(rune.Value);
+                x += (direction == TextDirection.Horizontal ? Font.MeasureCharacter(rune.Value) : Font.MeasureRotatedCharacter(rune.Value)) + gap;
             }
         }
 

@@ -160,6 +160,34 @@ public sealed class InternalPipelineTests
         Assert.Equal(cell.OuterBounds.Height, cell.Text.Height * page.PointsPerDot, 3);
     }
 
+    [Theory]
+    [InlineData(false, "A1 C1 D1")]
+    [InlineData(true, "A1 B1 C1 D1")]
+    public void ComposePageShouldSkipEmptyCellsWithoutFormat(bool hasTable, string expected)
+    {
+        // Arrange: B1 has only a number format, and a table may color empty cells
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = "Text";
+            sheet.Cell("B1").Style.NumberFormat.Format = "0.00";
+            sheet.Cell("C1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.Red;
+            sheet.Cell("D1").Style.Border.BottomBorder = ClosedXML.Excel.XLBorderStyleValues.Thin;
+            if (hasTable)
+            {
+                sheet.Range("A3:B4").CreateTable("Items");
+            }
+        });
+
+        // Act
+        using var template = new TemplateWorkbook(stream);
+        var renderPlan = PdfRenderPlanner.BuildPlan(template.ReportWorkbook);
+        var cells = TestHelper.ComposePage(template.ReportWorkbook.Sheets[0], renderPlan[0]).Cells;
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', cells.Where(static x => x.Cell.Row == 1).Select(static x => x.CellAddress)));
+    }
+
     [Fact]
     public void DebugDumperShouldWriteWorkbookAndPdfPreparationAsJson()
     {

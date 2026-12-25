@@ -1,6 +1,8 @@
 namespace OysterReport.Internal;
 
-internal sealed class PdfPageComposer
+using System.Buffers;
+
+internal sealed class PdfPageComposer : IDisposable
 {
     private const int FrameInset = CellTextLayout.Origin;
 
@@ -13,12 +15,12 @@ internal sealed class PdfPageComposer
     private readonly CellTextLayout textLayout;
 
     private readonly IReadOnlyList<ReportCell> cells;
-    private readonly CellText?[] texts;
     private readonly List<ReportRange> splitMerges;
     private readonly Dictionary<ReportRange, CellText?> splitTexts = [];
     private readonly List<(ReportImage Image, ReportRect Bounds)> images;
     private readonly List<(string Name, ReportRect Bounds)> unsupportedDrawings;
 
+    private CellText?[] texts;
     private CellRegions? regions;
 
     public PdfPageComposer(ReportSheet sheet, PrintLayout layout, CellTextStyles styles, ReportRenderOption renderOption)
@@ -32,10 +34,21 @@ internal sealed class PdfPageComposer
         textLayout = new CellTextLayout(styles, new RowBaseline(sheet, layout, styles), renderOption);
 
         cells = layout.Cells;
-        texts = new CellText?[cells.Count];
+        texts = ArrayPool<CellText?>.Shared.Rent(cells.Count);
         splitMerges = CollectSplitMerges();
         images = layout.Images.Select(x => (x, ResolveBounds(x))).ToList();
         unsupportedDrawings = renderOption.OnRenderWarning is null ? [] : layout.UnsupportedDrawings.Select(x => (x.Name, ResolveBounds(x))).ToList();
+    }
+
+    public void Dispose()
+    {
+        textLayout.Dispose();
+        var array = texts;
+        texts = [];
+        if (array.Length > 0)
+        {
+            ArrayPool<CellText?>.Shared.Return(array, true);
+        }
     }
 
     private ReportRect ResolveBounds(ReportDrawing drawing) =>
@@ -180,6 +193,11 @@ internal sealed class PdfPageComposer
                     AddMergedCell(results, cell, merge.Range, texts[index] ??= CreateMergedText(cell, merge.Range), rowBand, columnBand);
                 }
 
+                continue;
+            }
+
+            if ((cell.DisplayText.Length == 0) && !cell.Style.HasVisibleFormat && (sheet.Tables.Count == 0))
+            {
                 continue;
             }
 
@@ -332,7 +350,7 @@ internal sealed class PdfPageComposer
             frame = frame with { Right = columns.GetStart(stop) + (stop > columnBand.Last ? FrameInset : -FrameInset) - origin };
         }
 
-        return frame.Contains(bounds) ? null : frame;
+        return frame.Contains(bounds) || text.FitsInk(frame) ? null : frame;
     }
 
     private bool StopsText(ReportCell cell) =>

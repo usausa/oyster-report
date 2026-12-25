@@ -7,7 +7,7 @@ using System.Text;
 using OysterReport.Internal.OpenXml;
 using OysterReport.Internal.Pdf;
 
-internal sealed class CellTextLayout
+internal sealed class CellTextLayout : IDisposable
 {
     public const int Origin = 4;
 
@@ -25,10 +25,15 @@ internal sealed class CellTextLayout
     private readonly double minUnderlineWidth;
     private readonly double minStrikeoutWidth;
 
-    private readonly List<TextLine> lines = [];
-    private readonly List<CellTextRun> runs = [];
-    private readonly List<TextBox> rules = [];
-    private readonly StringBuilder builder = new();
+    private readonly PooledList<TextLine> lines = new();
+    private readonly PooledList<CellTextRun> runs = new();
+    private readonly PooledList<TextBox> rules = new();
+
+    private int runStart;
+    private int ruleStart;
+    private bool hasMissingGlyph;
+
+    private ReadOnlySpan<CellTextRun> CurrentRuns => runs.Items[runStart..];
 
     public CellTextLayout(CellTextStyles styles, RowBaseline baselines, ReportRenderOption renderOption)
     {
@@ -36,6 +41,13 @@ internal sealed class CellTextLayout
         this.baselines = baselines;
         minUnderlineWidth = PrintUnits.ToExactDots(renderOption.UnderlineWidth) * styles.ScalePercent / PrintUnits.FullScalePercent;
         minStrikeoutWidth = PrintUnits.ToExactDots(renderOption.StrikeoutWidth) * styles.ScalePercent / PrintUnits.FullScalePercent;
+    }
+
+    public void Dispose()
+    {
+        lines.Dispose();
+        runs.Dispose();
+        rules.Dispose();
     }
 
     //--------------------------------------------------------------------------------
@@ -49,8 +61,8 @@ internal sealed class CellTextLayout
             return null;
         }
 
-        runs.Clear();
-        rules.Clear();
+        runStart = runs.Count;
+        ruleStart = rules.Count;
         var block = new TextBlock(cell, styles.Resolve(cell.Style), width, height);
         return cell.Style.Alignment.Direction switch
         {
@@ -190,18 +202,17 @@ internal sealed class CellTextLayout
         return block.Cell.Merge is null ? baseline : Math.Min(baseline, height + Origin - block.LineLow);
     }
 
-    private CellText CreateResult(in TextBlock block, string text, bool hasMissingGlyph, HorizontalAlignment? overflow, bool hasHiddenLine = false)
+    private CellText CreateResult(in TextBlock block, string text, bool hasMissing, HorizontalAlignment? overflow, bool hasHiddenLine = false)
     {
         AddRules(block, text);
-        return new CellText(block.Font, text, block.Cell.Style.Alignment.Direction, runs)
+        return new CellText(block.Font, text, block.Cell.Style.Alignment.Direction, runs.GetRange(runStart), rules.GetRange(ruleStart))
         {
             Width = block.Width,
             Height = block.Height,
-            Rules = [.. rules],
             OverflowsLeft = overflow is HorizontalAlignment.Right or HorizontalAlignment.Center or HorizontalAlignment.CenterContinuous,
             OverflowsRight = overflow is HorizontalAlignment.Left or HorizontalAlignment.Center or HorizontalAlignment.CenterContinuous,
             HasHiddenLine = hasHiddenLine,
-            HasMissingGlyph = hasMissingGlyph
+            HasMissingGlyph = hasMissing
         };
     }
 
@@ -251,16 +262,25 @@ internal sealed class CellTextLayout
     {
         var extent = block.Font.Measure(text);
         var available = block.Width - block.Padding - block.Font.Overhang - block.Indent - FillReserve;
-        var count = extent.Width > 0 ? Math.Max(1, available / (extent.Width + block.Indent)) : 1;
-        var left = Origin + block.Padding + block.Indent;
-        var baseline = ResolveBaseline(block);
-        for (var i = 0; i < count; i++)
+        var count = extent.Width > 0 ? available / (extent.Width + block.Indent) : 1;
+        if (count > 1)
         {
-            runs.Add(new CellTextRun(0, text.Length, left + (i * extent.Width), baseline, extent.Width) { Spacing = extent.Spacing });
+            text = Repeat(text, count);
+            extent = block.Font.Measure(text);
         }
 
+        runs.Add(new CellTextRun(0, text.Length, Origin + block.Padding + block.Indent, ResolveBaseline(block), extent.Width) { Spacing = extent.Spacing });
         return CreateResult(block, text, extent.HasMissingGlyph, null);
     }
+
+    private static string Repeat(string text, int count) =>
+        String.Create(text.Length * count, text, static (destination, value) =>
+        {
+            for (; !destination.IsEmpty; destination = destination[value.Length..])
+            {
+                value.CopyTo(destination);
+            }
+        });
 
     //--------------------------------------------------------------------------------
     // Wrap
@@ -270,7 +290,7 @@ internal sealed class CellTextLayout
     {
         var font = block.Font;
         var (left, right) = ResolveWrapRange(block, horizontal);
-        var extent = BreakText(font, text, right - left);
+        var hasMissing = TextBreaker.Break(text, right - left, font, lines);
         var count = Math.Min(lines.Count, Math.Max(1, (block.Height + font.LinePitch - 1) / font.LinePitch));
         var spacing = 0d;
         var baseline = ResolveFirstBaseline(block, count, ref spacing);
@@ -284,15 +304,26 @@ internal sealed class CellTextLayout
             }
         }
 
-        if (runs.Count == 0)
+        if (runs.Count == runStart)
         {
             runs.Add(new CellTextRun(0, 0, left, baseline, 0d));
         }
 
-        return CreateResult(block, text, extent.HasMissingGlyph, null, HasHiddenLine(count));
+        return CreateResult(block, text, hasMissing, null, HasHiddenLine(count));
     }
 
-    private bool HasHiddenLine(int visibleCount) => lines.FindIndex(visibleCount, static x => x.Length > 0) >= 0;
+    private bool HasHiddenLine(int visibleCount)
+    {
+        foreach (ref readonly var line in lines.Items[visibleCount..])
+        {
+            if (line.Length > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static (int Left, int Right) ResolveWrapRange(in TextBlock block, HorizontalAlignment horizontal)
     {
@@ -308,22 +339,6 @@ internal sealed class CellTextLayout
 
     private static int ResolveBoxWidth(in TextBlock block, HorizontalAlignment horizontal) =>
         horizontal == HorizontalAlignment.CenterContinuous ? block.AvailableWidth + ContinuousWidth : block.AvailableWidth;
-
-    private TextExtent BreakText(CellFont font, string text, int available)
-    {
-        var extent = font.Measure(text);
-        if ((extent.Width <= available) && !text.Contains('\n', StringComparison.Ordinal))
-        {
-            lines.Clear();
-            lines.Add(new TextLine(0, TextBreaker.TrimEnd(text, 0, text.Length), true));
-        }
-        else
-        {
-            TextBreaker.Break(text, available, font, lines);
-        }
-
-        return extent;
-    }
 
     private double ResolveFirstBaseline(in TextBlock block, int count, ref double spacing)
     {
@@ -350,7 +365,7 @@ internal sealed class CellTextLayout
 
     private void AddLine(in TextBlock block, string text, TextLine line, HorizontalAlignment horizontal, int left, int right, double y)
     {
-        var extent = block.Font.Measure(text.AsSpan(line.Start, line.Length));
+        var extent = line.Extent;
         switch (horizontal)
         {
             case HorizontalAlignment.Distributed:
@@ -381,20 +396,50 @@ internal sealed class CellTextLayout
         var hasMargin = isDistributed && block.Cell.Style.Alignment.JustifiesLastLine;
         var gap = Math.Max(0d, right - left - extent.Width) / (gaps + (hasMargin ? 2 : 0));
         var x = left + (hasMargin ? gap : 0d);
+        var canJoin = !block.Font.HasRule && (block.Cell.Style.Alignment.Direction == TextDirection.Horizontal);
         var start = line.Start;
-        for (var i = line.Start + 1; i <= line.End; i++)
+        while (start < line.End)
         {
-            if ((i < line.End) && !TextBreaker.CanStretch(text[i - 1], text[i]))
+            var next = canJoin ? FindJoinedEnd(block.Font, text, start, line.End) : start;
+            if (next > start)
             {
-                continue;
+                var advance = block.Font.MeasureCharacter(text[start]) + gap;
+                var width = (next - start) * advance;
+                runs.Add(new CellTextRun(start, next - start, x, y, width - gap) { Spacing = advance - block.Font.FullWidth });
+                x += width;
+            }
+            else
+            {
+                next = FindGap(text, start + 1, line.End);
+                var end = TextBreaker.TrimEnd(text, start, next);
+                extent = block.Font.Measure(text.AsSpan(start, end - start));
+                runs.Add(new CellTextRun(start, end - start, x, y, extent.Width) { Spacing = extent.Spacing });
+                x += extent.Width + (end < next ? block.Font.Measure(text.AsSpan(end, next - end)).Width : 0) + gap;
             }
 
-            var end = TextBreaker.TrimEnd(text, start, i);
-            extent = block.Font.Measure(text.AsSpan(start, end - start));
-            runs.Add(new CellTextRun(start, end - start, x, y, extent.Width) { Spacing = extent.Spacing });
-            x += extent.Width + block.Font.Measure(text.AsSpan(end, i - end)).Width + gap;
-            start = i;
+            start = next;
         }
+    }
+
+    private static int FindJoinedEnd(CellFont font, string text, int start, int end)
+    {
+        var index = start;
+        while ((index < end) && font.IsFullWidth(text[index]) && ((index + 1 == end) || TextBreaker.CanStretch(text[index], text[index + 1])))
+        {
+            index++;
+        }
+
+        return index;
+    }
+
+    private static int FindGap(string text, int index, int end)
+    {
+        while ((index < end) && !TextBreaker.CanStretch(text[index - 1], text[index]))
+        {
+            index++;
+        }
+
+        return index;
     }
 
     private static int CountGaps(string text, TextLine line)
@@ -442,8 +487,18 @@ internal sealed class CellTextLayout
     private CellText CreateBoxedLine(in TextBlock block, string text, HorizontalAlignment horizontal)
     {
         var (left, right) = ResolveWrapRange(block, horizontal);
-        AddLine(block, text, new TextLine(0, TextBreaker.TrimEnd(text, 0, text.Length), true), horizontal, left, right, ResolveBaseline(block));
-        return CreateResult(block, text, block.Font.Measure(text).HasMissingGlyph, null);
+        var hasMissing = SetLine(block.Font, text);
+        AddLine(block, text, lines[0], horizontal, left, right, ResolveBaseline(block));
+        return CreateResult(block, text, hasMissing, null);
+    }
+
+    private bool SetLine(CellFont font, string text)
+    {
+        var extent = font.Measure(text);
+        var length = TextBreaker.TrimEnd(text, 0, text.Length);
+        lines.Clear();
+        lines.Add(new TextLine(0, length, true) { Extent = length == text.Length ? extent : font.Measure(text.AsSpan(0, length)) });
+        return extent.HasMissingGlyph;
     }
 
     private static string? ResolveValueText(in TextBlock block, int available)
@@ -573,37 +628,67 @@ internal sealed class CellTextLayout
         var baseline = ResolveLineBaseline(ref block, markedText);
         var font = block.Font;
         var fillIndex = markedText.IndexOf(LayoutMarks.Fill, StringComparison.Ordinal);
-        var rest = block.LineWidth - MeasureMarked(font, markedText);
         var fill = fillIndex < 0 ? default : markedText[fillIndex + 1];
+        var head = fillIndex < 0 ? markedText : markedText.AsSpan(0, fillIndex);
+        var tail = fillIndex < 0 ? default : markedText.AsSpan(fillIndex + 2);
+        var headWidth = MeasureMarked(font, head);
+        var tailWidth = MeasureMarked(font, tail);
+        var rest = block.LineWidth - headWidth - tailWidth;
         var count = CountFills(font, fill, rest);
-        var tail = fillIndex < 0 ? default : MeasureMarked(font, markedText.AsSpan(fillIndex + 2));
-        var head = MeasureMarked(font, fillIndex < 0 ? markedText : markedText.AsSpan(0, fillIndex));
         var isFilled = (fillIndex >= 0) && (rest >= 0);
 
-        builder.Clear();
+        hasMissingGlyph = false;
+        var start = 0;
+        var fillText = (count > 0) && (fill != ' ') ? new string(fill, count) : string.Empty;
         var alignment = isFilled && (block.Cell.Style.Alignment.Horizontal == HorizontalAlignment.General) ? HorizontalAlignment.Left : horizontal;
-        var x = ResolveLeft(block, alignment, head + tail + (count * font.MeasureCharacter(fill)));
-        x = AddMarkedRuns(font, fillIndex < 0 ? markedText : markedText.AsSpan(0, fillIndex), x, baseline);
+        var x = ResolveLeft(block, alignment, headWidth + tailWidth + (count * font.MeasureCharacter(fill)));
+        x = AddMarkedRuns(font, head, ref start, x, baseline);
         if (fillIndex >= 0)
         {
-            var tailLeft = isFilled ? block.Width - block.Padding - Origin - tail : x;
-            runs.Add(new CellTextRun(0, 0, x, baseline, tailLeft - x));
-            if ((count > 0) && (fill != ' '))
+            var tailLeft = isFilled ? block.Width - block.Padding - Origin - tailWidth : x;
+            if (font.HasRule)
             {
-                AddRun(font, new string(fill, count), x, baseline);
+                runs.Add(new CellTextRun(0, 0, x, baseline, tailLeft - x));
             }
 
-            AddMarkedRuns(font, markedText.AsSpan(fillIndex + 2), tailLeft, baseline);
+            if (fillText.Length > 0)
+            {
+                AddRun(font, fillText, ref start, x, baseline);
+            }
+
+            AddMarkedRuns(font, tail, ref start, tailLeft, baseline);
         }
 
-        if (builder.Length == 0)
+        if (!HasText(CurrentRuns))
         {
             return null;
         }
 
-        var text = builder.ToString();
         var canOverflow = !block.IsValue && !isFilled && !block.CanShrink && (block.Cell.Merge is null);
-        return CreateResult(block, text, font.Measure(text).HasMissingGlyph, canOverflow ? horizontal : null);
+        return CreateResult(block, ResolveMarkedText(block.Cell, markedText, head, fillText, tail), hasMissingGlyph, canOverflow ? horizontal : null);
+    }
+
+    private static bool HasText(ReadOnlySpan<CellTextRun> values)
+    {
+        foreach (ref readonly var value in values)
+        {
+            if (value.Length > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ResolveMarkedText(ReportCell cell, string markedText, ReadOnlySpan<char> head, string fillText, ReadOnlySpan<char> tail)
+    {
+        if (fillText.Length > 0)
+        {
+            return String.Concat(LayoutMarks.Remove(head), fillText, LayoutMarks.Remove(tail));
+        }
+
+        return ReferenceEquals(markedText, cell.Value.LayoutText) ? cell.DisplayText : LayoutMarks.Remove(markedText);
     }
 
     private static int CountFills(CellFont font, char fill, int rest)
@@ -612,31 +697,41 @@ internal sealed class CellTextLayout
         return width > 0 ? Math.Max(0, rest / width) : 0;
     }
 
-    private int AddMarkedRuns(CellFont font, ReadOnlySpan<char> markedText, int x, double baseline)
+    private int AddMarkedRuns(CellFont font, ReadOnlySpan<char> markedText, ref int start, int x, double baseline)
     {
         while (!markedText.IsEmpty)
         {
             if (markedText[0] is LayoutMarks.Blank or LayoutMarks.Fill)
             {
-                x += markedText[0] == LayoutMarks.Blank ? font.MeasureCharacter(markedText[1]) : 0;
+                if (markedText[0] == LayoutMarks.Blank)
+                {
+                    x += font.MeasureCharacter(markedText[1]);
+                    start++;
+                }
+
                 markedText = markedText[2..];
                 continue;
             }
 
             var length = markedText.IndexOfAny(LayoutMarks.Blank, LayoutMarks.Fill);
             length = length < 0 ? markedText.Length : length;
-            x = AddRun(font, markedText[..length], x, baseline);
+            x = AddRun(font, markedText[..length], ref start, x, baseline);
             markedText = markedText[length..];
         }
 
         return x;
     }
 
-    private int AddRun(CellFont font, ReadOnlySpan<char> text, int x, double baseline)
+    private int AddRun(CellFont font, ReadOnlySpan<char> text, ref int start, int x, double baseline)
     {
         var extent = font.Measure(text);
-        runs.Add(new CellTextRun(builder.Length, text.Length, x, baseline, extent.Width) { Spacing = extent.Spacing });
-        builder.Append(text);
+        hasMissingGlyph |= extent.HasMissingGlyph;
+        if (font.HasRule || !text.IsWhiteSpace())
+        {
+            runs.Add(new CellTextRun(start, text.Length, x, baseline, extent.Width) { Spacing = extent.Spacing });
+        }
+
+        start += text.Length;
         return x + extent.Width;
     }
 
@@ -689,17 +784,8 @@ internal sealed class CellTextLayout
     private CellText CreateRotatedText(in TextBlock block, in TextBlock drawn, string text, HorizontalAlignment horizontal, VerticalAlignment vertical, bool isWrapped)
     {
         var font = drawn.Font;
-        var extent = font.Measure(text);
         var available = block.InnerHeight - (2 * drawn.Padding) - VerticalWrapReserve - font.Overhang;
-        if (isWrapped)
-        {
-            BreakText(font, text, available);
-        }
-        else
-        {
-            lines.Clear();
-            lines.Add(new TextLine(0, TextBreaker.TrimEnd(text, 0, text.Length), true));
-        }
+        var hasMissing = isWrapped ? TextBreaker.Break(text, available, font, lines) : SetLine(font, text);
 
         var isUp = block.Cell.Style.Alignment.Direction == TextDirection.Up;
         var pitch = block.Font.LinePitch;
@@ -714,7 +800,7 @@ internal sealed class CellTextLayout
             AddRotatedLine(drawn, text, line, vertical, isWrapped, left + ((isUp ? i : count - 1 - i) * (pitch + spacing)), available);
         }
 
-        return CreateResult(drawn, text, extent.HasMissingGlyph, null, HasHiddenLine(count));
+        return CreateResult(drawn, text, hasMissing, null, HasHiddenLine(count));
     }
 
     private static (double Left, double Spacing) ResolveLines(in TextBlock block, HorizontalAlignment horizontal, int count, int pitch, bool startsRight)
@@ -735,7 +821,7 @@ internal sealed class CellTextLayout
     {
         var isUp = block.Cell.Style.Alignment.Direction == TextDirection.Up;
         var origin = Origin + block.Padding + block.Font.Overhang;
-        var extent = block.Font.Measure(text.AsSpan(line.Start, line.Length));
+        var extent = line.Extent;
         if ((isWrapped || block.IsValue) && ((vertical == VerticalAlignment.Distributed) || ((vertical == VerticalAlignment.Justify) && !line.EndsParagraph)) && (CountGaps(text, line) > 0))
         {
             var start = runs.Count;
@@ -810,12 +896,12 @@ internal sealed class CellTextLayout
             AddStackedLine(block, text, lines[i], left + ((lines.Count - 1 - i) * (pitch + spacing)), pitch);
         }
 
-        if (runs.Count == 0)
+        if (runs.Count == runStart)
         {
             runs.Add(new CellTextRun(0, 0, left, block.InnerHeight, 0d));
         }
 
-        return CreateResult(block, text, block.Font.Measure(text).HasMissingGlyph, null);
+        return CreateResult(block, text, block.Font.HasMissingGlyph(text), null);
     }
 
     private static string ResolveStackedValueText(in TextBlock block)
@@ -1004,7 +1090,7 @@ internal sealed class CellTextLayout
         {
             if (!block.Font.IsAccounting || (text[0] != '#'))
             {
-                AddValueRule(block.Font, text, rule, minThickness, block.Font.IsAccounting ? ResolveBaseline(block, block.Height) : runs[0].Y);
+                AddValueRule(block.Font, text, rule, minThickness, block.Font.IsAccounting ? ResolveBaseline(block, block.Height) : runs[runStart].Y);
             }
         }
         else if (block.Font.IsAccounting)
@@ -1022,7 +1108,7 @@ internal sealed class CellTextLayout
     {
         var left = Double.MaxValue;
         var right = Double.MinValue;
-        foreach (var run in runs)
+        foreach (ref readonly var run in CurrentRuns)
         {
             var value = text.AsSpan(run.Start, run.Length);
             if ((run.Length == 0) || !value.IsWhiteSpace())
@@ -1042,7 +1128,7 @@ internal sealed class CellTextLayout
     {
         var direction = block.Cell.Style.Alignment.Direction;
         var bottom = rule.Top + Math.Max(rule.Thickness, minThickness);
-        foreach (var run in runs)
+        foreach (ref readonly var run in CurrentRuns)
         {
             if ((run.Length > 0) && (run.Width > 0d))
             {

@@ -278,6 +278,7 @@ internal sealed class StyleCatalog
 
         foreach (var xf in styles.CellFormats.Elements<CellFormat>())
         {
+            var alignment = xf.Alignment;
             yield return new CellXfEntry(
                 (int)(xf.FontId?.Value ?? 0u),
                 (int)(xf.FillId?.Value ?? 0u),
@@ -286,13 +287,13 @@ internal sealed class StyleCatalog
                 xf.ApplyFont?.Value ?? false,
                 xf.ApplyFill?.Value ?? false,
                 xf.ApplyBorder?.Value ?? false,
-                EnumMaps.ToHorizontalAlignment(xf.Alignment?.Horizontal?.Value),
-                EnumMaps.ToVerticalAlignment(xf.Alignment?.Vertical?.Value),
-                xf.Alignment?.WrapText?.Value ?? false,
-                (int)(xf.Alignment?.Indent?.Value ?? 0u),
-                EnumMaps.ToTextDirection(xf.Alignment?.TextRotation?.Value),
-                xf.Alignment?.ShrinkToFit?.Value ?? false,
-                xf.Alignment?.JustifyLastLine?.Value ?? false);
+                EnumMaps.ToHorizontalAlignment(alignment?.Horizontal?.Value),
+                EnumMaps.ToVerticalAlignment(alignment?.Vertical?.Value),
+                alignment?.WrapText?.Value ?? false,
+                (int)(alignment?.Indent?.Value ?? 0u),
+                EnumMaps.ToTextDirection(alignment?.TextRotation?.Value),
+                alignment?.ShrinkToFit?.Value ?? false,
+                alignment?.JustifyLastLine?.Value ?? false);
         }
     }
 
