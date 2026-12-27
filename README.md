@@ -92,7 +92,7 @@ var engine = new OysterReportEngine { RenderingOptions = options };
 engine.GeneratePdf([invoice1, invoice2], output);
 ```
 
-`&L` `&C` `&R` `&P` `&N` `&A` `&F` `&D` `&T` `&&` are supported. Placeholders in the header and footer are replaced by `ReplacePlaceholder` and `ReplacePlaceholders`.
+`&L` `&C` `&R` `&P` `&N` `&A` `&F` `&D` `&T` `&&` are supported. `&"font,style"` `&14` `&B` `&I` `&U` `&E` `&S` `&X` `&Y` `&KRRGGBB` format the text. Placeholders in the header and footer are replaced by `ReplacePlaceholder` and `ReplacePlaceholders`.
 
 ## Images
 
