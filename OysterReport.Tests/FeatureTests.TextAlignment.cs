@@ -253,7 +253,7 @@ public sealed partial class FeatureTests
     [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "あ@16,170 い@282,170 う@548,170 え@814,170", "q rg BT Tf Tc Tm Tj ET Q")]
     [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, false, true, false, "あ@16,170 い@282,170 う@548,170 え@814,170", "q rg BT Tf Tm Tj Td Tj Td Tj Td Tj ET re f re f re f re f Q")]
     [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, false, false, true, "あ@16,170 い@282,170 う@548,170 え@814,170", "q rg BT Tf Tm Tj Td Tj Td Tj Td Tj ET re f re f re f re f Q")]
-    [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, true, false, false, "あ@16,170 い@281.7,170 う@547.3,170 え@813,170 あ@18.9,170 い@284.6,170 う@550.2,170 え@815.9,170", "q rg BT Tf Tc Tm Tj Tm Tj ET Q")]
+    [InlineData("あいうえ", XLAlignmentHorizontalValues.Distributed, 0, true, false, false, "あ@16,170 い@282,170 う@548,170 え@814,170 あ@18.9,170 い@284.9,170 う@550.9,170 え@816.9,170", "q rg BT Tf Tc Tm Tj Tm Tj ET Q")]
     [InlineData("あいAうえ", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "あ@16,170 い@223.8,170 A@431.5,170 う@606.2,170 え@814,170", "q rg BT Tf Tc Tm Tj Td Tj Td Tj ET Q")]
     [InlineData("あ　い、う", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "あ@16,170 い@343.3,170 、@578.7,170 う@814,170", "q rg BT Tf Tm Tj Tc Td Tj ET Q")]
     [InlineData("AB CD", XLAlignmentHorizontalValues.Distributed, 0, false, false, false, "A@16,170 B@74.6,170 C@769,170 D@835.7,170", "q rg BT Tf Tm Tj Td Tj ET Q")]
@@ -678,14 +678,14 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData("11111", 0, "1@16,254 1@73.9,254 1@131.7,254 1@189.6,254 1@247.5,254")]
-    [InlineData("11111", 90, "1@885,263 1@885,205.1 1@885,147.3 1@885,89.4 1@885,31.5")]
+    [InlineData("11111", 0, "1@16,254 1@73.9,254 1@131.9,254 1@189.8,254 1@247.8,254")]
+    [InlineData("11111", 90, "1@885,263 1@885,205.1 1@885,147.1 1@885,89.2 1@885,31.2")]
     [InlineData("あ1い", 0, "あ@16,254 1@108,254 い@165.9,254")]
-    [InlineData("ssss", 0, "s@16,254 s@57.9,254 s@99.8,254 s@141.7,254")]
-    [InlineData("ssss", 90, "s@885,263 s@885,220.1 s@885,177.2 s@885,134.3")]
+    [InlineData("ssss", 0, "s@16,254 s@59,254 s@102,254 s@145,254")]
+    [InlineData("ssss", 90, "s@885,263 s@885,220 s@885,177 s@885,134")]
     public void TextAlignmentShouldPlaceLettersOnDots(string text, int rotation, string expected)
     {
-        // Arrange: a digit is 58 dots wide, and the width of the letter is between 42 and 43 dots
+        // Arrange: a digit is 58 dots wide, and the width of the letter is 42.495 dots
         using var stream = CreateTextWorkbook(cell =>
         {
             cell.Value = text;

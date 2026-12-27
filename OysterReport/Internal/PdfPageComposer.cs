@@ -196,7 +196,7 @@ internal sealed class PdfPageComposer : IDisposable
                 continue;
             }
 
-            if ((cell.DisplayText.Length == 0) && !cell.Style.HasVisibleFormat && (sheet.Tables.Count == 0))
+            if (!cell.HasText && !cell.Style.HasVisibleFormat && (sheet.Tables.Count == 0))
             {
                 continue;
             }
@@ -322,9 +322,9 @@ internal sealed class PdfPageComposer : IDisposable
     private CellText? GetText(RowCells rowCells, int index)
     {
         var cell = cells[index];
-        return cell.DisplayText.Length == 0
-            ? null
-            : texts[index] ??= textLayout.Create(cell, layout.GetTextWidth(cell.Column, CellTextLayout.ResolveEndColumn(cells, index, rowCells.End)), rows.GetSize(cell.Row));
+        return cell.HasText
+            ? texts[index] ??= textLayout.Create(cell, layout.GetTextWidth(cell.Column, CellTextLayout.ResolveEndColumn(cells, index, rowCells.End)), rows.GetSize(cell.Row))
+            : null;
     }
 
     private TextBox? ResolveTextClip(RowCells rowCells, int index, CellText text, PrintBand columnBand)

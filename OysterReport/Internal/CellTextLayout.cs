@@ -56,7 +56,7 @@ internal sealed class CellTextLayout : IDisposable
 
     public CellText? Create(ReportCell cell, int width, int height)
     {
-        if (cell.DisplayText.Length == 0)
+        if (!cell.HasText)
         {
             return null;
         }
@@ -73,6 +73,8 @@ internal sealed class CellTextLayout : IDisposable
     }
 
     private static bool IsValueKind(CellValueKind kind) => kind != CellValueKind.Text;
+
+    private static bool IsNumberKind(CellValueKind kind) => kind is CellValueKind.Number or CellValueKind.DateTime or CellValueKind.TimeSpan;
 
     public static HorizontalAlignment ResolveHorizontal(ReportCell cell)
     {
@@ -133,21 +135,21 @@ internal sealed class CellTextLayout : IDisposable
     private CellText? CreateText(in TextBlock block)
     {
         var horizontal = ResolveHorizontal(block.Cell);
-        var text = block.Cell.DisplayText;
-        if ((block.Cell.Value.LayoutText is { } markedText) && !markedText.Contains(LayoutMarks.General, StringComparison.Ordinal))
+        var text = ResolveMarkedText(block.Cell);
+        if (HasMarks(block.Cell, text))
         {
-            if (!IsValueKind(block.Cell.Value.Kind) && !block.CanShrink && (markedText.IndexOf(LayoutMarks.Fill, StringComparison.Ordinal) > 0) && (MeasureMarked(block.Font, markedText) > block.LineWidth))
+            if (!IsValueKind(block.Cell.Value.Kind) && !FitsFill(block, text, block.LineWidth))
             {
                 return CreateOverflow(block, block.LineWidth);
             }
 
-            if (!block.IsWrapped)
+            if (!block.IsWrapped && (block.CanFill || (horizontal != HorizontalAlignment.Fill)))
             {
-                return CreateMarked(block, markedText, horizontal);
+                return CreateMarked(block, text, horizontal);
             }
 
-            text = ExpandMarks(block, markedText, block.LineWidth);
-            horizontal = ResolveFilledHorizontal(block.Cell, markedText, horizontal);
+            horizontal = ResolveFilledHorizontal(block.Cell, text, horizontal);
+            text = ExpandMarks(block, text, ResolveWrapWidth(block, horizontal));
         }
 
         if (horizontal == HorizontalAlignment.Fill)
@@ -234,7 +236,8 @@ internal sealed class CellTextLayout : IDisposable
 
     private TextBlock Shrink(in TextBlock block, string text, int length, int paddingCount)
     {
-        var available = Math.Max(0, length - (paddingCount * (block.Padding + block.Font.Overhang)) - ShrinkReserve);
+        length -= ShrinkReserve + block.Indent;
+        var available = Math.Max(0, length - (paddingCount * (block.Padding + block.Font.Overhang)));
         var width = MeasureText(block.Cell, block.Font, text);
         if (width <= available)
         {
@@ -245,7 +248,7 @@ internal sealed class CellTextLayout : IDisposable
         for (var step = block.IsValue ? 2 : 1; ; step++)
         {
             var style = styles.Create(block.Cell.Style, percent);
-            if ((percent == 1) || (MeasureText(block.Cell, style.Font, text) <= length - (paddingCount * (style.Padding + style.Font.Overhang)) - ShrinkReserve))
+            if ((percent == 1) || (MeasureText(block.Cell, style.Font, text) <= length - (paddingCount * (style.Padding + style.Font.Overhang))))
             {
                 return block with { Font = style.Font, Padding = style.Padding };
             }
@@ -335,6 +338,12 @@ internal sealed class CellTextLayout : IDisposable
             HorizontalAlignment.Right => (left, right - block.Indent),
             _ => (left + block.Indent, right)
         };
+    }
+
+    private static int ResolveWrapWidth(in TextBlock block, HorizontalAlignment horizontal)
+    {
+        var (left, right) = ResolveWrapRange(block, horizontal);
+        return right - left;
     }
 
     private static int ResolveBoxWidth(in TextBlock block, HorizontalAlignment horizontal) =>
@@ -465,15 +474,18 @@ internal sealed class CellTextLayout : IDisposable
         }
 
         var horizontal = ResolveHorizontal(block.Cell);
-        var hasMarks = LayoutMarks.HasMarks(text);
+        var hasMarks = HasMarks(block.Cell, text);
         if (block.IsWrapped && (horizontal != HorizontalAlignment.Fill))
         {
-            return hasMarks
-                ? CreateBoxedLine(block, ExpandMarks(block, text, block.LineWidth), ResolveFilledHorizontal(block.Cell, text, horizontal))
-                : CreateBoxedLine(block, text, horizontal);
+            horizontal = ResolveFilledHorizontal(block.Cell, text, horizontal);
+            return CreateBoxedLine(block, hasMarks ? ExpandMarks(block, text, ResolveWrapWidth(block, horizontal)) : text, horizontal);
         }
 
-        if (hasMarks)
+        if (hasMarks && !block.CanFill && (horizontal == HorizontalAlignment.Fill))
+        {
+            text = LayoutMarks.Remove(text);
+        }
+        else if (hasMarks)
         {
             return CreateMarked(block, text, horizontal);
         }
@@ -482,7 +494,7 @@ internal sealed class CellTextLayout : IDisposable
     }
 
     private static HorizontalAlignment ResolveFilledHorizontal(ReportCell cell, string markedText, HorizontalAlignment horizontal) =>
-        (cell.Style.Alignment.Horizontal == HorizontalAlignment.General) && markedText.Contains(LayoutMarks.Fill, StringComparison.Ordinal) ? HorizontalAlignment.Left : horizontal;
+        (cell.Style.Alignment.Horizontal == HorizontalAlignment.General) && (horizontal == HorizontalAlignment.Right) && markedText.Contains(LayoutMarks.Fill, StringComparison.Ordinal) ? HorizontalAlignment.Left : horizontal;
 
     private CellText CreateBoxedLine(in TextBlock block, string text, HorizontalAlignment horizontal)
     {
@@ -512,7 +524,7 @@ internal sealed class CellTextLayout : IDisposable
 
         if (block.CanShrink)
         {
-            return (layoutText is null) || layoutText.Contains(LayoutMarks.General, StringComparison.Ordinal) ? text : layoutText;
+            return ResolveMarkedText(block.Cell);
         }
 
         var generalIndex = layoutText?.IndexOf(LayoutMarks.General, StringComparison.Ordinal) ?? -1;
@@ -522,7 +534,7 @@ internal sealed class CellTextLayout : IDisposable
         }
 
         text = layoutText ?? text;
-        return MeasureMarked(block.Font, text) <= available - block.Indent ? text : null;
+        return MeasureText(block.Cell, block.Font, text) <= available - block.Indent ? text : null;
     }
 
     private static string? ResolveGeneralText(in TextBlock block, string text, string layoutText, int generalIndex, int available)
@@ -590,6 +602,32 @@ internal sealed class CellTextLayout : IDisposable
     // Marks
     //--------------------------------------------------------------------------------
 
+    private static string ResolveMarkedText(ReportCell cell)
+    {
+        if ((cell.Value.LayoutText is not { } layoutText) || ReferenceEquals(layoutText, LayoutMarks.OverflowText))
+        {
+            return cell.DisplayText;
+        }
+
+        var generalIndex = layoutText.IndexOf(LayoutMarks.General, StringComparison.Ordinal);
+        if (generalIndex < 0)
+        {
+            return layoutText;
+        }
+
+        if (!LayoutMarks.HasMarks(layoutText))
+        {
+            return cell.DisplayText;
+        }
+
+        var head = layoutText.AsSpan(0, generalIndex);
+        var tail = layoutText.AsSpan(generalIndex + 1);
+        return String.Concat(head, cell.DisplayText.AsSpan()[LayoutMarks.Remove(head).Length..^LayoutMarks.Remove(tail).Length], tail);
+    }
+
+    private static bool HasMarks(ReportCell cell, string text) =>
+        (cell.Value.LayoutText is not null) && LayoutMarks.HasMarks(text);
+
     private static int MeasureText(ReportCell cell, CellFont font, string text) =>
         cell.Value.LayoutText is null ? font.Measure(text).Width : MeasureMarked(font, text);
 
@@ -633,19 +671,19 @@ internal sealed class CellTextLayout : IDisposable
         var tail = fillIndex < 0 ? default : markedText.AsSpan(fillIndex + 2);
         var headWidth = MeasureMarked(font, head);
         var tailWidth = MeasureMarked(font, tail);
-        var rest = block.LineWidth - headWidth - tailWidth;
-        var count = CountFills(font, fill, rest);
-        var isFilled = (fillIndex >= 0) && (rest >= 0);
+        var rest = block.LineWidth - block.Indent - headWidth - tailWidth;
+        var count = block.CanFill ? CountFills(font, fill, rest) : 0;
+        var isFilled = (fillIndex >= 0) && ((rest >= 0) || !block.CanFill);
 
         hasMissingGlyph = false;
         var start = 0;
         var fillText = (count > 0) && (fill != ' ') ? new string(fill, count) : string.Empty;
-        var alignment = isFilled && (block.Cell.Style.Alignment.Horizontal == HorizontalAlignment.General) ? HorizontalAlignment.Left : horizontal;
+        var alignment = isFilled ? ResolveFilledHorizontal(block.Cell, markedText, horizontal) : horizontal;
         var x = ResolveLeft(block, alignment, headWidth + tailWidth + (count * font.MeasureCharacter(fill)));
         x = AddMarkedRuns(font, head, ref start, x, baseline);
         if (fillIndex >= 0)
         {
-            var tailLeft = isFilled ? block.Width - block.Padding - Origin - tailWidth : x;
+            var tailLeft = isFilled && ((count > 0) || !head.IsEmpty) ? block.Width - block.Padding - Origin - tailWidth - ResolveTailIndent(block, markedText, horizontal) : x;
             if (font.HasRule)
             {
                 runs.Add(new CellTextRun(0, 0, x, baseline, tailLeft - x));
@@ -665,8 +703,11 @@ internal sealed class CellTextLayout : IDisposable
         }
 
         var canOverflow = !block.IsValue && !isFilled && !block.CanShrink && (block.Cell.Merge is null);
-        return CreateResult(block, ResolveMarkedText(block.Cell, markedText, head, fillText, tail), hasMissingGlyph, canOverflow ? horizontal : null);
+        return CreateResult(block, ResolveFilledText(block.Cell, markedText, head, fillText, tail), hasMissingGlyph, canOverflow ? horizontal : null);
     }
+
+    private static int ResolveTailIndent(in TextBlock block, string markedText, HorizontalAlignment horizontal) =>
+        (horizontal == HorizontalAlignment.Right) && !markedText.Contains(LayoutMarks.Blank, StringComparison.Ordinal) ? block.Indent : 0;
 
     private static bool HasText(ReadOnlySpan<CellTextRun> values)
     {
@@ -681,7 +722,7 @@ internal sealed class CellTextLayout : IDisposable
         return false;
     }
 
-    private static string ResolveMarkedText(ReportCell cell, string markedText, ReadOnlySpan<char> head, string fillText, ReadOnlySpan<char> tail)
+    private static string ResolveFilledText(ReportCell cell, string markedText, ReadOnlySpan<char> head, string fillText, ReadOnlySpan<char> tail)
     {
         if (fillText.Length > 0)
         {
@@ -735,17 +776,22 @@ internal sealed class CellTextLayout : IDisposable
         return x + extent.Width;
     }
 
+    private static bool FitsFill(in TextBlock block, string markedText, int available) =>
+        !block.CanFill || (block.Indent > 0) || (markedText.IndexOf(LayoutMarks.Fill, StringComparison.Ordinal) <= 0) || (MeasureMarked(block.Font, markedText) <= available);
+
     private static string ExpandMarks(in TextBlock block, string markedText, int available)
     {
         var text = LayoutMarks.Remove(markedText);
         var fillIndex = markedText.IndexOf(LayoutMarks.Fill, StringComparison.Ordinal);
-        if (fillIndex < 0)
+        if ((fillIndex < 0) || !block.CanFill)
         {
             return text;
         }
 
         var fill = markedText[fillIndex + 1];
-        var count = CountFills(block.Font, fill, available - block.Font.Measure(text).Width);
+        var count = (block.Cell.Style.Alignment.Direction == TextDirection.Stacked) && IsNumberKind(block.Cell.Value.Kind)
+            ? Math.Max(0, (available / block.Font.Line.Height) - CountStacked(text))
+            : CountFills(block.Font, fill, available - block.Font.Measure(text).Width);
         return text.Insert(LayoutMarks.Remove(markedText.AsSpan(0, fillIndex)).Length, new string(fill, count));
     }
 
@@ -766,17 +812,14 @@ internal sealed class CellTextLayout : IDisposable
             _ => alignment.Horizontal
         };
 
-        var text = cell.DisplayText;
-        if (isValue)
+        var available = block.LineHeight;
+        var text = isValue ? ResolveValueText(block, available) : ResolveMarkedText(cell);
+        if ((text is null) || (!isValue && !FitsFill(block, text, available)))
         {
-            var available = block.Height - (2 * block.Padding) - WidthReserve - block.Font.Overhang;
-            if (ResolveValueText(block, available) is not { } value)
-            {
-                return CreateOverflow(block, available);
-            }
-
-            text = LayoutMarks.HasMarks(value) ? ExpandMarks(block, value, available) : value;
+            return CreateOverflow(block, available);
         }
+
+        text = HasMarks(cell, text) ? ExpandMarks(block, text, available - block.Indent) : text;
 
         return CreateRotatedText(block, block.CanShrink ? Shrink(block, text, block.Height, 2) : block, text, horizontal, alignment.Vertical, !isValue && block.IsWrapped);
     }
@@ -870,7 +913,8 @@ internal sealed class CellTextLayout : IDisposable
     private CellText CreateStacked(TextBlock block)
     {
         var cell = block.Cell;
-        var text = block.IsValue ? ResolveStackedValueText(block) : cell.DisplayText;
+        var text = block.IsValue ? ResolveStackedValueText(block) : ResolveMarkedText(cell);
+        text = HasMarks(cell, text) ? ExpandMarks(block, text, block.LineHeight - block.Indent) : text;
         var pitch = block.Font.LinePitch;
         if (block.CanShrink)
         {
@@ -906,7 +950,7 @@ internal sealed class CellTextLayout : IDisposable
 
     private static string ResolveStackedValueText(in TextBlock block)
     {
-        var text = block.Cell.DisplayText;
+        var text = ResolveMarkedText(block.Cell);
         var layoutText = block.Cell.Value.LayoutText;
         var generalIndex = layoutText?.IndexOf(LayoutMarks.General, StringComparison.Ordinal) ?? -1;
         if ((generalIndex < 0) || block.CanShrink)
@@ -919,7 +963,7 @@ internal sealed class CellTextLayout : IDisposable
         {
             if (WriteGeneralText(layoutText!, generalIndex, (double)block.Cell.Value.RawValue!, length) is { } result)
             {
-                return LayoutMarks.Remove(result);
+                return result;
             }
         }
 
@@ -936,7 +980,7 @@ internal sealed class CellTextLayout : IDisposable
         }
 
         var percent = Math.Max(1, styles.ScalePercent * block.Height / height);
-        for (var step = 1; ; step++)
+        for (var step = IsNumberKind(block.Cell.Value.Kind) ? 2 : 1; ; step++)
         {
             var style = styles.Create(block.Cell.Style, percent);
             if ((percent == 1) || (count * style.Font.Line.Height <= block.Height))
@@ -1088,7 +1132,7 @@ internal sealed class CellTextLayout : IDisposable
         }
         else if (block.IsValue)
         {
-            if (!block.Font.IsAccounting || (text[0] != '#'))
+            if (!block.Font.IsAccounting || (text is not ['#', ..]))
             {
                 AddValueRule(block.Font, text, rule, minThickness, block.Font.IsAccounting ? ResolveBaseline(block, block.Height) : runs[runStart].Y);
             }
@@ -1157,9 +1201,13 @@ internal sealed class CellTextLayout : IDisposable
 
         public int LineWidth => AvailableWidth - Font.Overhang;
 
+        public int LineHeight => Height - (2 * Padding) - WidthReserve - Font.Overhang;
+
         public int InnerHeight => Cell.Merge is null ? Height : Height - MergedReserve;
 
         public bool CanShrink => !IsWrapped && Cell.Style.Alignment.ShrinkToFit;
+
+        public bool CanFill => !Cell.Style.Alignment.ShrinkToFit;
 
         public bool IsValue =>
             IsValueKind(Cell.Value.Kind) &&

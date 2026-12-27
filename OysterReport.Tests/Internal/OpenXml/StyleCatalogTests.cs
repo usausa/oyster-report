@@ -153,6 +153,64 @@ public sealed class StyleCatalogTests
         Assert.Equal(10d, styles.DefaultFontSize);
     }
 
+    [Theory]
+    [InlineData("en-US", "<a:latin typeface=\"Body\"/><a:ea typeface=\"East\"/><a:font script=\"Jpan\" typeface=\"Japanese\"/>", "Body")]
+    [InlineData("ja-JP", "<a:latin typeface=\"Body\"/><a:ea typeface=\"East\"/><a:font script=\"Jpan\" typeface=\"Japanese\"/>", "Japanese")]
+    [InlineData("ja-JP", "<a:latin typeface=\"Body\"/><a:ea typeface=\"East\"/>", "East")]
+    [InlineData("ja-JP", "<a:latin typeface=\"Body\"/><a:ea typeface=\"\"/>", null)]
+    public void LoadShouldReadThemeFonts(string culture, string fonts, string? expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "Hello",
+            document =>
+            {
+                using var theme = new MemoryStream(Encoding.UTF8.GetBytes($"""
+                    <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Test"><a:themeElements><a:fontScheme name="Test">
+                    <a:majorFont><a:latin typeface="Heading"/><a:ea typeface="Heading"/></a:majorFont><a:minorFont>{fonts}</a:minorFont>
+                    </a:fontScheme></a:themeElements></a:theme>
+                    """));
+                document.WorkbookPart!.ThemePart!.FeedData(theme);
+            });
+
+        // Act
+        var styles = LoadStyles(stream, culture);
+
+        // Assert
+        Assert.Equal(expected, styles.BodyFontName);
+        Assert.Equal("Heading", styles.HeadingFontName);
+    }
+
+    [Theory]
+    [InlineData("ja-JP", "游ゴシック", "游ゴシック Light")]
+    [InlineData("en-US", null, null)]
+    public void LoadShouldUseFontsOfCultureWithoutTheme(string culture, string? expectedBody, string? expectedHeading)
+    {
+        // Act
+        var styles = LoadEmptyStyles(culture);
+
+        // Assert
+        Assert.Equal(expectedBody, styles.BodyFontName);
+        Assert.Equal(expectedHeading, styles.HeadingFontName);
+    }
+
+    [Fact]
+    public void LoadShouldUseFirstFontForHeaderAndFooter()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "Hello",
+            static document => document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!.Fonts!.ReplaceChild(
+                new Font(new Bold(), new Italic(), new Strike(), new Underline(), new FontSize { Val = 12d }, new Color { Rgb = "FF00FF00" }, new FontName { Val = "Arial" }),
+                document.WorkbookPart.WorkbookStylesPart.Stylesheet.Fonts.Elements<Font>().First()));
+
+        // Act
+        var styles = LoadStyles(stream);
+
+        // Assert
+        Assert.Equal(new ReportFont { Name = "Arial", Size = 12d, Bold = true, Italic = true, Strikeout = true, Underline = UnderlineStyle.Single, ColorHex = "#FF00FF00" }, styles.HeaderFooterFont);
+    }
+
     //--------------------------------------------------------------------------------
     // Fills / borders / cell formats
     //--------------------------------------------------------------------------------

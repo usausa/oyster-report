@@ -44,6 +44,47 @@ public sealed class RenderOptionTests
         Assert.Equal(1, TestHelper.GetImageCount(pdf, 1));
     }
 
+    [Theory]
+    [InlineData("jpg", 3, new byte[] { 0xFE })]
+    [InlineData("bmp", 18, new byte[] { 0, 0, 0, 0 })]
+    [InlineData("bmp", 18, new byte[] { 0xFF, 0xFF, 0xFF, 0xFF })]
+    [InlineData("bmp", 22, new byte[] { 0, 0, 0, 0 })]
+    [InlineData("bmp", 28, new byte[] { 0, 0 })]
+    [InlineData("png", 16, new byte[] { 0, 0, 0, 0 })]
+    [InlineData("png", 20, new byte[] { 0xFF, 0xFF, 0xFF, 0xFF })]
+    [InlineData("png", 24, new byte[] { 32 })]
+    [InlineData("png", 41, new byte[] { 0x78, 0xBB })]
+    public void ImageConverterShouldReceiveBrokenImage(string format, int offset, byte[] value)
+    {
+        // Arrange: 1 x 1 images with a broken size, bit depth or compression header
+        var image = format switch
+        {
+            "jpg" => [0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0],
+            "bmp" => Convert.FromBase64String("Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA=="),
+            _ => Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        };
+        value.CopyTo(image, offset);
+        var converted = new List<int>();
+        var warnings = new List<ReportRenderWarning>();
+        var options = new ReportRenderOption
+        {
+            ImageConverter = bytes =>
+            {
+                converted.Add(bytes.Length);
+                return OnePxPng;
+            },
+            OnRenderWarning = warnings.Add
+        };
+
+        // Act
+        var pdf = Render(CreateWorkbookWithImage(image), options);
+
+        // Assert
+        Assert.Equal(new[] { image.Length }, converted);
+        Assert.Empty(warnings);
+        Assert.Equal(1, TestHelper.GetImageCount(pdf, 1));
+    }
+
     [Fact]
     public void ImageConverterShouldWarnWhenItReturnsNull()
     {
@@ -197,6 +238,54 @@ public sealed class RenderOptionTests
         Assert.Equal(expected, TestHelper.GetRectPositions(pdf, (1d, 0d, 0d)));
     }
 
+    [Theory]
+    [InlineData(100, "158,106,53,25 158,70,53,50")]
+    [InlineData(50, "158,57,27,12.5 158,40,27,25")]
+    public void LineWidthShouldWidenThinLineOfHeader(int scale, string expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            workbook =>
+            {
+                var sheet = workbook.AddWorksheet("Report");
+                sheet.PageSetup.Scale = scale;
+                sheet.Cell("A1").Value = "Text";
+            },
+            static document => TestWorkbookFactory.GetWorksheet(document).Append(new HeaderFooter(new OddHeader("&L&KFF0000&U&SA"))));
+
+        // Act
+        var pdf = Render(stream, new ReportRenderOption { UnderlineWidth = 3d, StrikeoutWidth = 6d }, new TestFontResolver(TestHelper.IpaExGothicFontPath));
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetRectPositions(pdf, (1d, 0d, 0d)));
+    }
+
+    [Fact]
+    public void DefaultCellFontSizeShouldBeUsedForFontOfZeroSize()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook =>
+            {
+                var cell = workbook.AddWorksheet("Report").Cell("A1");
+                cell.Value = "A";
+                cell.Style.Font.FontName = "ＭＳ ゴシック";
+            },
+            static document =>
+            {
+                foreach (var size in document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!.Fonts!.Descendants<FontSize>().Skip(1))
+                {
+                    size.Val = 0d;
+                }
+            });
+
+        // Act
+        var pdf = Render(stream, new ReportRenderOption { DefaultCellFontSize = 18d }, new TestFontResolver(TestHelper.IpaExGothicFontPath));
+
+        // Assert
+        Assert.Equal(18d, TestHelper.GetLetters(pdf, 1)[0].PointSize, 2);
+    }
+
     //--------------------------------------------------------------------------------
     // Font collections
     //--------------------------------------------------------------------------------
@@ -262,6 +351,64 @@ public sealed class RenderOptionTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VariableFontShouldBeUsedInWeightOfCell(bool isResolver)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Range("A1:A2").Style.Font.FontName = "Oyster Test Variable";
+            sheet.Cell("A1").Value = "A";
+            sheet.Cell("A2").Value = "B";
+            sheet.Cell("A2").Style.Font.Bold = true;
+        });
+        var options = new ReportRenderOption
+        {
+            UseSystemFonts = false,
+            FontDirectories = isResolver ? [] : [Path.GetDirectoryName(TestHelper.VariableFontPath)!]
+        };
+
+        // Act
+        var pdf = Render(stream, options, isResolver ? new SingleFontResolver("Oyster Test Variable", File.ReadAllBytes(TestHelper.VariableFontPath)) : null);
+
+        // Assert
+        Assert.Equal("A:OysterTestVariable-Regular B:OysterTestVariable-Bold", String.Join(' ', TestHelper.GetLetters(pdf, 1).Select(static x => $"{x.Value}:{x.FontName![7..]}")));
+    }
+
+    [Fact]
+    public void VariableFontShouldBeBoldWhenNameOfFaceIsUsed()
+    {
+        // Arrange: the resolver does not know the name of the face
+        var resolver = new SingleFontResolver("Requested", File.ReadAllBytes(TestHelper.VariableFontPath), "Face");
+        var manager = new PdfFontManager(resolver, FontLocator.Create(new ReportRenderOption { UseSystemFonts = false }));
+        manager.Resolve(new ReportFont { Name = "Requested" }, 11);
+
+        // Act
+        var font = manager.Resolve(new ReportFont { Name = "Face", Bold = true }, 11);
+
+        // Assert
+        Assert.Equal("OysterTestVariable-Bold", font.Face.PostScriptName);
+        Assert.False(font.SimulateBold);
+    }
+
+    [Fact]
+    public void VariableFontShouldNotBeBoldWhenResolverSimulatesBold()
+    {
+        // Arrange
+        var resolver = new SingleFontResolver("Requested", File.ReadAllBytes(TestHelper.VariableFontPath), mustSimulateBold: true);
+        var manager = new PdfFontManager(resolver, FontLocator.Create(new ReportRenderOption { UseSystemFonts = false }));
+
+        // Act
+        var font = manager.Resolve(new ReportFont { Name = "Requested", Bold = true }, 11);
+
+        // Assert
+        Assert.Equal("OysterTestVariable-Regular", font.Face.PostScriptName);
+        Assert.True(font.SimulateBold);
+    }
+
     [Fact]
     public void DisabledSystemFontsShouldFailWhenNoFontIsAvailable()
     {
@@ -271,6 +418,102 @@ public sealed class RenderOptionTests
 
         // Act / Assert
         Assert.Throws<InvalidOperationException>(() => Render(stream, options));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("&L&B&C&R")]
+    public void HeaderFooterFontShouldNotBeRequiredWithoutText(string? header)
+    {
+        // Arrange
+        using var stream = CreateHeaderWorkbook("Cell Font", header);
+
+        // Act
+        var pdf = Render(stream, new ReportRenderOption { UseSystemFonts = false }, new SingleFontResolver("Cell Font", File.ReadAllBytes(TestHelper.IpaExGothicFontPath)));
+
+        // Assert
+        Assert.Equal("日本", TestHelper.ExtractAllText(pdf));
+    }
+
+    [Fact]
+    public void HeaderFooterFontShouldFailWhenNoFontIsAvailable()
+    {
+        // Arrange
+        using var stream = CreateHeaderWorkbook("Cell Font", "&LAB");
+        var resolver = new SingleFontResolver("Cell Font", File.ReadAllBytes(TestHelper.IpaExGothicFontPath));
+
+        // Act / Assert
+        Assert.Throws<InvalidOperationException>(() => Render(stream, new ReportRenderOption { UseSystemFonts = false }, resolver));
+    }
+
+    [Fact]
+    public void HeaderFooterFontShouldBeResolvedByFontResolver()
+    {
+        // Arrange
+        var directory = CreateFontDirectory();
+        try
+        {
+            using var stream = CreateHeaderWorkbook("IPAexGothic", "&LAB");
+            var options = new ReportRenderOption { UseSystemFonts = false, FontDirectories = [directory.FullName], HeaderFooterFallbackFonts = ["Missing Font", "Header Font"] };
+
+            // Act
+            var pdf = Render(stream, options, new SingleFontResolver("Header Font", File.ReadAllBytes(AssetPath("OysterTestCompactFont.otf"))));
+
+            // Assert
+            var letters = TestHelper.GetLetters(pdf, 1);
+            Assert.EndsWith("IPAexGothic", letters.Single(static x => x.Value == "日").FontName, StringComparison.Ordinal);
+            Assert.EndsWith("OysterTestCff", letters.Single(static x => x.Value == "A").FontName, StringComparison.Ordinal);
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Theory]
+    [InlineData("&LA漢B字", "A@450:OysterTestCff:92 漢@505:IPAexGothic:92 B@597:OysterTestCff:92 字@654:IPAexGothic:92", false)]
+    [InlineData("&LA漢 字B", "A@450:OysterTestCff:92 漢@505:IPAexGothic:92 字@620:IPAexGothic:92 B@712:OysterTestCff:92", false)]
+    [InlineData("&LC漢C", "C@450:OysterTestVariable-Regular:92 漢@519:IPAexGothic:92 C@611:IPAexGothic:92", false)]
+    [InlineData("&L&XA漢", "A@450:OysterTestCff:61 漢@487:IPAexGothic:61", false)]
+    [InlineData("&LA\U0001F600B", "A@450:OysterTestCff:92 B@551:OysterTestCff:92", true)]
+    public void HeaderFooterFontShouldBeReplacedForMissingGlyph(string header, string expected, bool isMissing)
+    {
+        // Arrange
+        using var stream = CreateHeaderWorkbook("Header Font", header, "Header Font");
+        var warnings = new List<ReportRenderWarning>();
+        var options = new ReportRenderOption
+        {
+            UseSystemFonts = false,
+            FontDirectories = [Path.GetDirectoryName(TestHelper.IpaExGothicFontPath)!, Path.GetDirectoryName(TestHelper.VariableFontPath)!],
+            HeaderFooterFallbackFonts = ["Missing Font", "Oyster Test Variable", "IPAexGothic"],
+            OnRenderWarning = warnings.Add
+        };
+
+        // Act
+        var pdf = Render(stream, options, new SingleFontResolver("Header Font", File.ReadAllBytes(AssetPath("OysterTestCompactFont.otf"))));
+
+        // Assert
+        var top = TestHelper.GetPageSize(pdf, 1).Height - 50d;
+        var letters = TestHelper.GetLetters(pdf, 1).Where(x => (x.StartBaseLine.Y > top) && (x.Value[0] >= 'A'));
+        Assert.Equal(expected, String.Join(' ', letters.Select(static x => $"{x.Value}@{x.StartBaseLine.X / 0.12d:0}:{x.FontName![7..]}:{x.PointSize / 0.12d:0}")));
+        Assert.Equal(isMissing, warnings.Any(static x => (x.Kind == ReportRenderWarningKind.MissingGlyph) && x.Message.Contains("\U0001F600", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(null, 11.04d)]
+    [InlineData(9d, 9d)]
+    public void HeaderFooterFontSizeShouldReplaceStandardSize(double? fontSize, double expected)
+    {
+        // Arrange
+        using var stream = CreateHeaderWorkbook("ＭＳ ゴシック", "&LAB&14C", "ＭＳ ゴシック");
+
+        // Act
+        var pdf = Render(stream, new ReportRenderOption { HeaderFooterFontSize = fontSize }, new TestFontResolver(TestHelper.IpaExGothicFontPath));
+
+        // Assert
+        var letters = TestHelper.GetLetters(pdf, 1);
+        Assert.Equal(expected, letters.Single(static x => x.Value == "A").PointSize, 2);
+        Assert.Equal(14.04d, letters.Single(static x => x.Value == "C").PointSize, 2);
     }
 
     [Fact]
@@ -360,6 +603,22 @@ public sealed class RenderOptionTests
 
     private static string AssetPath(string fileName) => Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
 
+    [Theory]
+    [InlineData(0d, 0)]
+    [InlineData(0.5d, 1)]
+    public void NormalBorderWidthShouldBeUsedForPattern(double width, int expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+            workbook.AddWorksheet("Report").Cell("B2").Style.Border.BottomBorder = XLBorderStyleValues.Dashed);
+
+        // Act
+        var pdf = Render(stream, new ReportRenderOption { NormalBorderWidth = width });
+
+        // Assert
+        Assert.Equal(expected, TestHelper.GetOperators(pdf, 1).Count(static x => x == "S"));
+    }
+
     private static byte[] Render(MemoryStream workbookStream, ReportRenderOption options, IReportFontResolver? resolver = null, bool embedMetadata = true)
     {
         workbookStream.Position = 0;
@@ -380,6 +639,27 @@ public sealed class RenderOptionTests
         });
         return stream.ToArray();
     }
+
+    private static MemoryStream CreateHeaderWorkbook(string fontName, string? header, string? standardFontName = null) =>
+        TestWorkbookFactory.CreateWorkbook(
+            workbook =>
+            {
+                var cell = workbook.AddWorksheet("Report").Cell("A1");
+                cell.Value = "日本";
+                cell.Style.Font.FontName = fontName;
+            },
+            document =>
+            {
+                if (standardFontName is not null)
+                {
+                    TestWorkbookFactory.SetStandardFont(document, standardFontName, 11d);
+                }
+
+                if (header is not null)
+                {
+                    TestWorkbookFactory.GetWorksheet(document).Append(new HeaderFooter(new OddHeader(header)));
+                }
+            });
 
     // Workbook whose picture part holds the given bytes (ClosedXML only accepts known formats, so the part is replaced)
     private static MemoryStream CreateWorkbookWithImage(byte[] imageBytes)
@@ -403,6 +683,23 @@ public sealed class RenderOptionTests
 
         stream.Position = 0;
         return stream;
+    }
+
+    [Theory]
+    [InlineData(100, "Corrupted font data.")]
+    [InlineData(Int32.MaxValue, "Invalid font header. unitsPerEm=[0], numGlyphs=[12239]")]
+    public void FontResolverShouldReportNameOfBrokenFont(int length, string expected)
+    {
+        // Arrange
+        var font = File.ReadAllBytes(TestHelper.IpaExGothicFontPath);
+        TestHelper.FindFontTable(font, "head").Slice(18, 2).Clear();
+
+        // Act
+        var ex = Assert.Throws<InvalidDataException>(() => ResolveFace([.. font.Take(length)], "Broken", null));
+
+        // Assert
+        Assert.Equal("Invalid font data. name=[Broken]", ex.Message);
+        Assert.Equal(expected, ex.InnerException!.Message);
     }
 
     private static DirectoryInfo CreateFontDirectory()
@@ -474,10 +771,10 @@ public sealed class RenderOptionTests
         return output;
     }
 
-    private sealed class SingleFontResolver(string family, byte[] data, string? face = null, int? faceIndex = null) : IReportFontResolver
+    private sealed class SingleFontResolver(string family, byte[] data, string? face = null, int? faceIndex = null, bool mustSimulateBold = false) : IReportFontResolver
     {
         public FontResolveInfo? ResolveTypeface(string familyName, bool bold, bool italic) =>
-            String.Equals(familyName, family, StringComparison.Ordinal) ? new FontResolveInfo(face ?? family) { FaceIndex = faceIndex } : null;
+            String.Equals(familyName, family, StringComparison.Ordinal) ? new FontResolveInfo(face ?? family) { FaceIndex = faceIndex, MustSimulateBold = mustSimulateBold } : null;
 
         public ReadOnlyMemory<byte>? GetFont(string faceName) => data;
     }

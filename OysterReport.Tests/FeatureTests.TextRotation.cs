@@ -133,8 +133,8 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData(XLAlignmentVerticalValues.Bottom, "s@885,263 s@885,220.2  @885,177.3 s@885,152 s@885,109.2")]
-    [InlineData(XLAlignmentVerticalValues.Distributed, "s@885,263 s@885,220.1 s@885,100 s@885,57.1")]
+    [InlineData(XLAlignmentVerticalValues.Bottom, "s@885,263 s@885,220.1  @885,177.1 s@885,151.9 s@885,108.9")]
+    [InlineData(XLAlignmentVerticalValues.Distributed, "s@885,263 s@885,220 s@885,102 s@885,59")]
     public void TextRotationShouldPlaceLettersOfWords(XLAlignmentVerticalValues vertical, string expected)
     {
         // Arrange: the width of the letter is between 42 and 43 dots
@@ -574,12 +574,34 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
+    [InlineData("12345", 43)]
+    [InlineData(12345d, 44)]
+    [InlineData(true, 58)]
+    public void TextRotationShouldSkipFirstStepOfNumbers(object value, int expected)
+    {
+        // Arrange
+        using var stream = CreateTextWorkbook(cell =>
+        {
+            cell.Value = XLCellValue.FromObject(value, CultureInfo.InvariantCulture);
+            cell.Style.Alignment.TextRotation = 255;
+            cell.Style.Alignment.ShrinkToFit = true;
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf($"{nameof(TextRotationShouldSkipFirstStepOfNumbers)}_{value.GetType().Name}", stream);
+
+        // Assert
+        Assert.Equal(expected * 0.12d, TestHelper.GetLetters(pdfBytes, 1)[0].PointSize, 2);
+    }
+
+    [Theory]
     [InlineData(90, 1234.5678d, "General", "1235↑@885,263")]
     [InlineData(-90, 1234.5678d, "General", "1235↓@27,31")]
     [InlineData(255, 1234.5678d, "General", "2@432,49 3@432,151 5@432,253")]
     [InlineData(90, 45672d, "yyyy/m/d", "####↑@491,255")]
     [InlineData(90, true, "General", "TRUE↑@491,263")]
     [InlineData(-90, XLError.DivisionByZero, "General", "####↓@421,23")]
+    [InlineData(255, -12d, "yyyy/m/d", "-@444.5,49 1@432,151 2@432,253")]
     public void TextRotationShouldFitValues(int rotation, object value, string format, string expected)
     {
         // Arrange

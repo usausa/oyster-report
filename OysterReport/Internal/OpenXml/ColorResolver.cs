@@ -22,6 +22,8 @@ internal sealed class ColorResolver
 
     private readonly ArgbColor[] themeColors;
 
+    public IReadOnlyList<ArgbColor> ThemeColors => themeColors;
+
     public ColorResolver(ArgbColor[] themeColors)
     {
         this.themeColors = themeColors;

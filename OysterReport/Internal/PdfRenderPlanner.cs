@@ -45,7 +45,7 @@ internal sealed record PdfHeaderFooterRenderInfo
 
     public double FooterBottom { get; init; }
 
-    public double Scale { get; init; } = 1d;
+    public int ScalePercent { get; init; } = PrintUnits.FullScalePercent;
 }
 
 internal readonly record struct PdfCellRenderInfo
@@ -81,7 +81,9 @@ internal sealed record PdfRenderPagePlan
 
     public ReportRect PrintableBounds { get; init; }
 
-    public double Scale { get; init; } = 1d;
+    public int ScalePercent { get; init; } = PrintUnits.FullScalePercent;
+
+    public double Scale => (double)ScalePercent / PrintUnits.FullScalePercent;
 
     public double PointsPerDot => PrintUnits.ToPoint(1d) / Scale;
 
@@ -185,7 +187,7 @@ internal static class PdfRenderPlanner
         {
             PageBounds = layout.PageBounds,
             PrintableBounds = layout.PrintableBounds,
-            Scale = layout.ScalePercent / 100d,
+            ScalePercent = layout.ScalePercent,
             Page = page
         };
 
@@ -236,7 +238,7 @@ internal static class PdfRenderPlanner
             Width = page.PrintableBounds.Width,
             HeaderTop = sheet.PageSetup.HeaderMarginPoint,
             FooterBottom = page.PageBounds.Height - sheet.PageSetup.FooterMarginPoint,
-            Scale = sheet.HeaderFooter.ScaleWithDocument ? page.Scale : 1d
+            ScalePercent = sheet.HeaderFooter.ScaleWithDocument ? page.ScalePercent : PrintUnits.FullScalePercent
         };
     }
 }

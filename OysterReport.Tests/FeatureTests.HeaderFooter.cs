@@ -1,5 +1,6 @@
 namespace OysterReport.Tests;
 
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 
 public sealed partial class FeatureTests
@@ -142,6 +143,40 @@ public sealed partial class FeatureTests
         Assert.Contains("FirstPage", TestHelper.GetPageText(pdfBytes, 1), StringComparison.Ordinal);
         Assert.Contains("NextPage", TestHelper.GetPageText(pdfBytes, 2), StringComparison.Ordinal);
         Assert.Contains("FirstPage", TestHelper.GetPageText(pdfBytes, 3), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(nameof(OddHeader), 1)]
+    [InlineData(nameof(OddFooter), 1)]
+    [InlineData(nameof(EvenHeader), 2)]
+    [InlineData(nameof(EvenFooter), 2)]
+    [InlineData(nameof(FirstHeader), 1)]
+    [InlineData(nameof(FirstFooter), 1)]
+    public void HeaderFooterShouldBeDrawnWithoutOtherTexts(string name, int expected)
+    {
+        // Arrange
+        using var stream = CreateHeaderFooterTemplate(x =>
+        {
+            x.DifferentFirst = name.StartsWith("First", StringComparison.Ordinal);
+            x.DifferentOddEven = true;
+            x.Append(name switch
+            {
+                nameof(OddHeader) => new OddHeader("&CTarget"),
+                nameof(OddFooter) => new OddFooter("&CTarget"),
+                nameof(EvenHeader) => new EvenHeader("&CTarget"),
+                nameof(EvenFooter) => new EvenFooter("&CTarget"),
+                nameof(FirstHeader) => new FirstHeader("&CTarget"),
+                _ => new FirstFooter("&CTarget")
+            });
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        CopyTemplatePages(workbook, 2);
+
+        // Act
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(HeaderFooterShouldBeDrawnWithoutOtherTexts)}_{name}", workbook);
+
+        // Assert
+        Assert.Equal([expected], Enumerable.Range(1, 2).Where(x => TestHelper.GetPageText(pdfBytes, x).Contains("Target", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -322,9 +357,9 @@ public sealed partial class FeatureTests
     //--------------------------------------------------------------------------------
 
     [Theory]
-    [InlineData(100u, null, 9d, "44.28 55.56 66.72 45.24", "780.84 792.12 803.28 802.20")]
-    [InlineData(50u, false, 9d, "44.28 55.56 66.72 45.24", "780.84 792.12 803.28 802.20")]
-    [InlineData(50u, null, 4.5d, "40.20 45.84 51.48 41.16", "793.32 798.96 804.60 803.04")]
+    [InlineData(100u, null, 11.04d, "45.72 57.96 70.20 46.68", "779.04 791.28 803.52 802.56")]
+    [InlineData(50u, false, 11.04d, "45.72 57.96 70.20 46.68", "779.04 791.28 803.52 802.56")]
+    [InlineData(50u, null, 5.52d, "40.80 46.92 53.04 42.00", "792.48 798.60 804.72 803.40")]
     public void HeaderFooterShouldPlaceLinesAsPrintedByExcel(uint scale, bool? scaleWithDocument, double expectedSize, string expectedHeader, string expectedFooter)
     {
         // Arrange: the margins are 36 points; three lines on the left and a single line on the right
@@ -347,17 +382,17 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData("&La_x000D_b", "44.28 55.56")]
-    [InlineData("&La_x000D__x000A_b", "44.28 66.72")]
-    [InlineData("&La_x000a__x000a_b", "44.28 66.72")]
-    [InlineData("&L_x000A_a_x000A_b", "55.56 66.72")]
+    [InlineData("&La_x000D_b", "45.72 57.96")]
+    [InlineData("&La_x000D__x000A_b", "45.72 70.20")]
+    [InlineData("&La_x000a__x000a_b", "45.72 70.20")]
+    [InlineData("&L_x000A_a_x000A_b", "57.96 70.20")]
     public void HeaderFooterShouldBreakLineAtEachControlCharacter(string header, string expected)
     {
         // Arrange
         using var stream = CreatePagingHeaderFooter(header, "&Lf_x000A_g");
 
         // Act
-        var pdfBytes = TestHelper.GeneratePdfAndSave(nameof(HeaderFooterShouldBreakLineAtEachControlCharacter), stream);
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(HeaderFooterShouldBreakLineAtEachControlCharacter)}_{header}", stream);
 
         // Assert
         AssertBaselines(expected, pdfBytes, "ab");
@@ -375,8 +410,8 @@ public sealed partial class FeatureTests
         // Assert
         var letters = TestHelper.GetLetters(pdfBytes, 1);
         var space = letters.First(static x => x.Value == " ").Width;
-        Assert.Equal(36d + (space * 2d), letters.Single(static x => x.Value == "a").StartBaseLine.X, 2);
-        Assert.Equal(559.32d - (space * 2d), letters.Single(static x => x.Value == "b").EndBaseLine.X, 0.05d);
+        Assert.Equal(36.96d + (space * 2d), letters.Single(static x => x.Value == "a").StartBaseLine.X, 2);
+        Assert.Equal(558.36d - (space * 2d), letters.Single(static x => x.Value == "b").EndBaseLine.X, 0.05d);
     }
 
     // The body text has none of the letters a to i
@@ -393,11 +428,11 @@ public sealed partial class FeatureTests
             {
                 var worksheet = TestWorkbookFactory.GetWorksheet(document);
                 worksheet.RemoveAllChildren<HeaderFooter>();
-                worksheet.InsertAfter(new HeaderFooter(new OddHeader(header), new OddFooter(footer)), GetPageSetup(document));
+                worksheet.InsertAfter(new HeaderFooter(new OddHeader(header) { Space = SpaceProcessingModeValues.Preserve }, new OddFooter(footer) { Space = SpaceProcessingModeValues.Preserve }), GetPageSetup(document));
                 postProcess?.Invoke(document);
             });
 
-    // From the top of the page, within the size of one screen pixel
+    // From the top of the page, within the size of one printer dot
     private static void AssertBaselines(string expected, byte[] pdfBytes, string texts)
     {
         var height = TestHelper.GetPageSize(pdfBytes, 1).Height;
@@ -405,7 +440,7 @@ public sealed partial class FeatureTests
         var baselines = texts.Select(x => height - letters.Single(y => y.Value[0] == x).StartBaseLine.Y).ToList();
         var expectedBaselines = expected.Split(' ').Select(static x => Double.Parse(x, CultureInfo.InvariantCulture)).ToList();
         Assert.Equal(expectedBaselines.Count, baselines.Count);
-        Assert.All(expectedBaselines.Zip(baselines), static x => Assert.Equal(x.First, x.Second, 0.6d));
+        Assert.All(expectedBaselines.Zip(baselines), static x => Assert.Equal(x.First, x.Second, 0.12d));
     }
 
     //--------------------------------------------------------------------------------

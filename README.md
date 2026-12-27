@@ -29,11 +29,27 @@ sheet.ReplacePlaceholders(new Dictionary<string, string?>
 sheet.ReplacePlaceholders(items.Select(static item => new Dictionary<string, string?>
 {
     ["ItemName"] = item.Name,
-    ["Amount"] = item.Amount.ToString()
+    ["Amount"] = item.Amount.ToString("N0", CultureInfo.InvariantCulture)
 }));
 
 using var output = File.Create("invoice.pdf");
 engine.GeneratePdf(workbook, output);
+```
+
+Replaced values are text. Format numbers and dates in code, because the number format of the cell is not applied.
+
+```csharp
+// Match the number of detail rows to the items before filling
+var row = sheet.FindRow("ItemName");
+if (items.Count == 0)
+{
+    row.Delete();
+}
+
+for (var i = 1; i < items.Count; i++)
+{
+    row = row.InsertCopyBelow();
+}
 ```
 
 ## Supported features

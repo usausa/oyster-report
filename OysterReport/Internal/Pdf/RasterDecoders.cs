@@ -2,6 +2,7 @@ namespace OysterReport.Internal.Pdf;
 
 using System.Buffers;
 using System.IO.Compression;
+using System.Numerics;
 using System.Text;
 
 // 8-bit samples; Colors = 1 (gray) or 3 (RGB); Alpha null when opaque
@@ -48,6 +49,10 @@ internal static class PngDecoder
         z.CopyTo(raw);
         var src = raw.GetBuffer();
         var srcPos = 0;
+        if ((long)width * height > src.Length * 8L)
+        {
+            throw new InvalidDataException($"Corrupted image data. width=[{width}], height=[{height}]");
+        }
 
         // samples[y, x, c] as 16-bit values (or palette index)
         var samples = new ushort[width * height * channels];
@@ -180,6 +185,12 @@ internal static class PngDecoder
 
 internal static class BmpDecoder
 {
+    private const int BitFields = 3;
+    private const int MaskedLayout = -1;
+    private const int MaskOffset = 54;
+    private const int AlphaMaskOffset = 66;
+    private const int AlphaHeaderSize = 56;
+
     public static RasterImage Decode(ReadOnlySpan<byte> bmp)
     {
         var dataOffset = BitConverter.ToInt32(bmp[10..]);
@@ -188,16 +199,30 @@ internal static class BmpDecoder
         var rawHeight = BitConverter.ToInt32(bmp[22..]);
         var bpp = BitConverter.ToUInt16(bmp[28..]);
         var compression = BitConverter.ToInt32(bmp[30..]);
-        if (compression is not (0 or 3))
+        if (compression is not (0 or BitFields))
         {
             throw new NotSupportedException($"Compressed BMP is not supported. compression=[{compression}]");
         }
 
+        if (bpp is not (1 or 4 or 8 or 16 or 24 or 32))
+        {
+            throw new NotSupportedException($"Unsupported BMP bit depth. bpp=[{bpp}]");
+        }
+
         var height = Math.Abs(rawHeight);
         var topDown = rawHeight < 0;
-        var stride = (((width * bpp) + 31) / 32) * 4;
+        var rowSize = ((((long)width * bpp) + 31) / 32) * 4;
+        if ((width <= 0) || (height == 0) || (rowSize > bmp.Length / height))
+        {
+            throw new InvalidDataException($"Corrupted image data. width=[{width}], height=[{height}]");
+        }
+
+        var stride = (int)rowSize;
         var paletteOffset = 14 + headerSize;
-        var hasAlpha = bpp == 32 && headerSize >= 56 && BitConverter.ToUInt32(bmp[(14 + 52)..]) != 0;
+        var hasAlpha = ((bpp == 32) || ((bpp == 16) && (compression == BitFields))) && (headerSize >= AlphaHeaderSize) && (BitConverter.ToUInt32(bmp[AlphaMaskOffset..]) != 0);
+        var masks = ReadMasks(bmp, bpp, compression, hasAlpha);
+        var layout = masks is null ? bpp : MaskedLayout;
+        var (redMask, greenMask, blueMask, alphaMask) = masks ?? default;
         var color = new byte[width * height * 3];
         var alpha = hasAlpha ? new byte[width * height] : null;
         for (var y = 0; y < height; y++)
@@ -206,7 +231,7 @@ internal static class BmpDecoder
             for (var x = 0; x < width; x++)
             {
                 int r, g, b, a = 255;
-                switch (bpp)
+                switch (layout)
                 {
                     case 24:
                         (b, g, r) = (row[x * 3], row[(x * 3) + 1], row[(x * 3) + 2]);
@@ -218,6 +243,10 @@ internal static class BmpDecoder
                         var index = bpp == 8 ? row[x] : (row[(x * bpp) / 8] >> (8 - bpp - ((x * bpp) % 8))) & ((1 << bpp) - 1);
                         var p = paletteOffset + (index * 4);
                         (b, g, r) = (bmp[p], bmp[p + 1], bmp[p + 2]);
+                        break;
+                    case MaskedLayout:
+                        var value = bpp == 16 ? BitConverter.ToUInt16(row[(x * 2)..]) : BitConverter.ToUInt32(row[(x * 4)..]);
+                        (r, g, b, a) = (GetSample(value, redMask), GetSample(value, greenMask), GetSample(value, blueMask), GetSample(value, alphaMask));
                         break;
                     default:
                         throw new NotSupportedException($"Unsupported BMP bit depth. bpp=[{bpp}]");
@@ -233,6 +262,35 @@ internal static class BmpDecoder
 
         return new RasterImage(width, height, 3, color, alpha);
     }
+
+    private static ColorMasks? ReadMasks(ReadOnlySpan<byte> bmp, int bpp, int compression, bool hasAlpha)
+    {
+        if (compression != BitFields)
+        {
+            return bpp == 16 ? new ColorMasks(0x7C00, 0x03E0, 0x001F, 0) : null;
+        }
+
+        var masks = new ColorMasks(
+            BitConverter.ToUInt32(bmp[MaskOffset..]),
+            BitConverter.ToUInt32(bmp[(MaskOffset + 4)..]),
+            BitConverter.ToUInt32(bmp[(MaskOffset + 8)..]),
+            hasAlpha ? BitConverter.ToUInt32(bmp[AlphaMaskOffset..]) : 0);
+        return (bpp == 32) && (masks is { Red: 0x00FF0000, Green: 0x0000FF00, Blue: 0x000000FF, Alpha: 0 or 0xFF000000 }) ? null : masks;
+    }
+
+    private static int GetSample(uint value, uint mask)
+    {
+        if (mask == 0)
+        {
+            return 0;
+        }
+
+        var shift = BitOperations.TrailingZeroCount(mask);
+        var max = mask >> shift;
+        return (int)((((ulong)((value & mask) >> shift) * 255) + (max / 2)) / max);
+    }
+
+    private readonly record struct ColorMasks(uint Red, uint Green, uint Blue, uint Alpha);
 }
 
 internal static class GifDecoder

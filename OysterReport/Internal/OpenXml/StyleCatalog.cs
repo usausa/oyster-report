@@ -14,7 +14,20 @@ internal sealed record FontEntry(
     bool Italic,
     UnderlineStyle Underline,
     bool Strike,
-    string ColorHex);
+    string ColorHex)
+{
+    public ReportFont CreateFont() =>
+        new()
+        {
+            Name = Name,
+            Size = Size,
+            Bold = Bold,
+            Italic = Italic,
+            Underline = Underline,
+            Strikeout = Strike,
+            ColorHex = ColorHex
+        };
+}
 
 internal sealed record FillEntry(
     FillPattern Pattern,
@@ -59,6 +72,10 @@ internal sealed class StyleCatalog
     private const string SystemDatePrefix = "[$-F800]";
     private const string SystemTimePrefix = "[$-F400]";
 
+    private const string JapaneseBodyFontName = "游ゴシック";
+    private const string JapaneseHeadingFontName = "游ゴシック Light";
+    private const string JapaneseScript = "Jpan";
+
     private const string JapaneseLongDate = "yyyy\"年\"m\"月\"d\"日\"";
     private const string JapaneseLongTime = "h:mm:ss";
 
@@ -84,6 +101,12 @@ internal sealed class StyleCatalog
 
     public double DefaultFontSize { get; }
 
+    public ReportFont HeaderFooterFont => Fonts.Length > 0 ? Fonts[0].CreateFont() : new ReportFont { Name = DefaultFontName, Size = DefaultFontSize };
+
+    public string? BodyFontName { get; private init; }
+
+    public string? HeadingFontName { get; private init; }
+
     private StyleCatalog(
         FontEntry[] fonts,
         FillEntry[] fills,
@@ -108,9 +131,11 @@ internal sealed class StyleCatalog
 
     public static StyleCatalog Load(WorkbookPart workbookPart, CultureInfo culture)
     {
-        var themeColors = LoadThemeColors(workbookPart.ThemePart);
-        var resolver = new ColorResolver(themeColors);
+        var theme = LoadTheme(workbookPart.ThemePart);
+        var resolver = new ColorResolver(LoadThemeColors(theme));
         var isJapanese = culture.Name is "ja" or "ja-JP";
+        var bodyFontName = ResolveThemeFontName(theme, "minorFont", isJapanese, JapaneseBodyFontName);
+        var headingFontName = ResolveThemeFontName(theme, "majorFont", isJapanese, JapaneseHeadingFontName);
 
         var styles = workbookPart.WorkbookStylesPart?.Stylesheet;
         if (styles is null)
@@ -124,7 +149,11 @@ internal sealed class StyleCatalog
                 resolver,
                 "Calibri",
                 11d,
-                isJapanese);
+                isJapanese)
+            {
+                BodyFontName = bodyFontName,
+                HeadingFontName = headingFontName
+            };
         }
 
         var fonts = ReadFonts(styles, resolver).ToArray();
@@ -136,7 +165,11 @@ internal sealed class StyleCatalog
         var defaultFontId = ResolveDefaultFontId(styles);
         var defaultFont = defaultFontId < fonts.Length ? fonts[defaultFontId] : new FontEntry("Calibri", 11, false, false, UnderlineStyle.None, false, "#FF000000");
 
-        return new StyleCatalog(fonts, fills, borders, cellXfs, customFormats, resolver, defaultFont.Name, defaultFont.Size, isJapanese);
+        return new StyleCatalog(fonts, fills, borders, cellXfs, customFormats, resolver, defaultFont.Name, defaultFont.Size, isJapanese)
+        {
+            BodyFontName = bodyFontName,
+            HeadingFontName = headingFontName
+        };
     }
 
     private static int ResolveDefaultFontId(Stylesheet styles)
@@ -257,15 +290,19 @@ internal sealed class StyleCatalog
 
         foreach (var b in styles.Borders.Elements<Border>())
         {
+            var left = b.LeftBorder;
+            var top = b.TopBorder;
+            var right = b.RightBorder;
+            var bottom = b.BottomBorder;
             yield return new BorderEntry(
-                EnumMaps.ToBorderStyle(b.LeftBorder?.Style?.Value),
-                b.LeftBorder?.Color,
-                EnumMaps.ToBorderStyle(b.TopBorder?.Style?.Value),
-                b.TopBorder?.Color,
-                EnumMaps.ToBorderStyle(b.RightBorder?.Style?.Value),
-                b.RightBorder?.Color,
-                EnumMaps.ToBorderStyle(b.BottomBorder?.Style?.Value),
-                b.BottomBorder?.Color);
+                EnumMaps.ToBorderStyle(left?.Style?.Value),
+                left?.Color,
+                EnumMaps.ToBorderStyle(top?.Style?.Value),
+                top?.Color,
+                EnumMaps.ToBorderStyle(right?.Style?.Value),
+                right?.Color,
+                EnumMaps.ToBorderStyle(bottom?.Style?.Value),
+                bottom?.Color);
         }
     }
 
@@ -390,7 +427,34 @@ internal sealed class StyleCatalog
         _ => "General"
     };
 
-    private static ArgbColor[] LoadThemeColors(ThemePart? themePart)
+    private static XDocument? LoadTheme(ThemePart? themePart)
+    {
+        if (themePart is null)
+        {
+            return null;
+        }
+
+        using var stream = themePart.GetStream();
+        return XDocument.Load(stream);
+    }
+
+    private static string? ResolveThemeFontName(XDocument? theme, string elementName, bool isJapanese, string japaneseName)
+    {
+        if (theme is null)
+        {
+            return isJapanese ? japaneseName : null;
+        }
+
+        var fonts = theme.Descendants(A + elementName).FirstOrDefault();
+        return isJapanese
+            ? GetTypeface(fonts?.Elements(A + "font").FirstOrDefault(static x => x.Attribute("script")?.Value == JapaneseScript)) ?? GetTypeface(fonts?.Element(A + "ea"))
+            : GetTypeface(fonts?.Element(A + "latin"));
+    }
+
+    private static string? GetTypeface(XElement? element) =>
+        element?.Attribute("typeface")?.Value is { Length: > 0 } name ? name : null;
+
+    private static ArgbColor[] LoadThemeColors(XDocument? theme)
     {
         var defaults = new[]
         {
@@ -407,14 +471,7 @@ internal sealed class StyleCatalog
             new ArgbColor(0xFF, 0x00, 0x00, 0xFF),
             new ArgbColor(0xFF, 0x80, 0x00, 0x80)
         };
-        if (themePart is null)
-        {
-            return defaults;
-        }
-
-        using var stream = themePart.GetStream();
-        var doc = XDocument.Load(stream);
-        var clrScheme = doc.Descendants(A + "clrScheme").FirstOrDefault();
+        var clrScheme = theme?.Descendants(A + "clrScheme").FirstOrDefault();
         if (clrScheme is null)
         {
             return defaults;

@@ -6,11 +6,40 @@ using System.IO.Compression;
 
 using OysterReport.Internal.Pdf;
 
+using SkiaSharp;
+
 using UglyToad.PdfPig;
 
 public sealed class PdfInfrastructureTests
 {
     private static readonly Lazy<byte[]> IpaExGothic = new(static () => File.ReadAllBytes(TestHelper.IpaExGothicFontPath));
+
+    private static readonly Dictionary<string, byte[]> CharStringOperators = new(StringComparer.Ordinal)
+    {
+        ["vmoveto"] = [4],
+        ["rlineto"] = [5],
+        ["hlineto"] = [6],
+        ["vlineto"] = [7],
+        ["rrcurveto"] = [8],
+        ["return"] = [11],
+        ["endchar"] = [14],
+        ["hstemhm"] = [18],
+        ["hintmask"] = [19],
+        ["rmoveto"] = [21],
+        ["hmoveto"] = [22],
+        ["rcurveline"] = [24],
+        ["rlinecurve"] = [25],
+        ["vvcurveto"] = [26],
+        ["hhcurveto"] = [27],
+        ["callgsubr"] = [29],
+        ["vhcurveto"] = [30],
+        ["hvcurveto"] = [31],
+        ["add"] = [12, 10],
+        ["hflex"] = [12, 34],
+        ["flex"] = [12, 35],
+        ["hflex1"] = [12, 36],
+        ["flex1"] = [12, 37]
+    };
 
     //--------------------------------------------------------------------------------
     // TrueType
@@ -26,7 +55,6 @@ public sealed class PdfInfrastructureTests
         Assert.False(font.IsCompactFont);
         Assert.Equal(2048, font.UnitsPerEm);
         Assert.NotEqual(0, font.GetGlyphId('日'));
-        Assert.True(font.CellSpace >= font.CellAscent + font.CellDescent);
     }
 
     [Fact]
@@ -42,6 +70,22 @@ public sealed class PdfInfrastructureTests
         // Assert
         Assert.Equal(standalone.GetGlyphId('本'), face.GetGlyphId('本'));
         Assert.Equal(standalone.GetAdvanceWidth(standalone.GetGlyphId('本')), face.GetAdvanceWidth(face.GetGlyphId('本')));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldNotFindFaceInBrokenCollection()
+    {
+        // Arrange: the offset of the first face is outside the file
+        var ttc = BuildCollection(IpaExGothic.Value, 2);
+        var index = TrueTypeFont.FindFaceIndex(ttc, "IPAexGothic");
+        BinaryPrimitives.WriteInt32BigEndian(ttc.AsSpan(12), Int32.MaxValue);
+
+        // Act
+        var brokenIndex = TrueTypeFont.FindFaceIndex(ttc, "IPAexGothic");
+
+        // Assert
+        Assert.Equal(0, index);
+        Assert.Null(brokenIndex);
     }
 
     [Fact]
@@ -162,6 +206,194 @@ public sealed class PdfInfrastructureTests
         Assert.False(hasSpaceOutline);
     }
 
+    [Theory]
+    [InlineData('A', 0x41)]
+    [InlineData('ÿ', 0xFF)]
+    [InlineData('€', 0x80)]
+    [InlineData('”', 0x94)]
+    [InlineData('Ÿ', 0x9F)]
+    [InlineData((char)0xF041, 0x41)]
+    [InlineData('α', 0)]
+    [InlineData('あ', 0)]
+    public void TrueTypeFontShouldMapSymbols(char value, int expected)
+    {
+        // Arrange: the only map is for symbols, from U+F020 to U+F0FF
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, "cmap"), 0, 1, 3, 0, 0, 12, 4, 32, 0, 4, 4, 1, 0, 0xF0FF, 0xFFFF, 0, 0xF020, 0xFFFF, 0x1000, 1, 0, 0);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal(expected, font.GetGlyphId(value));
+        Assert.Equal(expected != 0, font.HasGlyph(value));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldKeepLettersOfSymbolMap()
+    {
+        // Arrange: U+0041 and U+F041 are different glyphs
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, "cmap"), 0, 1, 3, 0, 0, 12, 4, 40, 0, 6, 4, 1, 2, 0x41, 0xF042, 0xFFFF, 0, 0x41, 0xF041, 0xFFFF, 0xFFC4, 0x0FC9, 1, 0, 0, 0);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal((5, 10, 11, 11), (font.GetGlyphId('A'), font.GetGlyphId(0xF041), font.GetGlyphId('B'), font.GetGlyphId(0xF042)));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldNotAddLettersToUnicodeMap()
+    {
+        // Arrange: the same characters as the map for symbols, in a map for Unicode
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, "cmap"), 0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 0xF0FF, 0xFFFF, 0, 0xF020, 0xFFFF, 0x1000, 1, 0, 0);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal((0, 0x41), (font.GetGlyphId('A'), font.GetGlyphId(0xF041)));
+    }
+
+    [Theory]
+    [InlineData("head", 18, 0)]
+    [InlineData("maxp", 4, 0)]
+    [InlineData("hhea", 34, 0)]
+    [InlineData("cmap", 2, 0)]
+    [InlineData("cmap", 2, 0xFFFF)]
+    public void TrueTypeFontShouldRejectBrokenTable(string tag, int offset, int value)
+    {
+        // Arrange
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, tag)[offset..], value);
+
+        // Act / Assert
+        Assert.Throws<InvalidDataException>(() => TrueTypeFont.Load(data));
+    }
+
+    [Theory]
+    [InlineData("glyf", 8, 0x7FFFFFFFu)]
+    [InlineData("glyf", 12, 0xFFFFFFFFu)]
+    [InlineData("loca", 8, 0xFFFFFFFFu)]
+    [InlineData("hmtx", 8, 0x7FFFFFFFu)]
+    [InlineData("hhea", 12, 35u)]
+    public void TrueTypeFontShouldRejectTableOutsideFile(string tag, int field, uint value)
+    {
+        // Arrange
+        var data = IpaExGothic.Value.ToArray();
+        WriteTableRecord(data, tag, field, value);
+
+        // Act / Assert
+        Assert.Throws<InvalidDataException>(() => TrueTypeFont.Load(data));
+    }
+
+    [Theory]
+    [InlineData("OS/2", 8, 0x7FFFFFFFu)]
+    [InlineData("vmtx", 12, 0xFFFFFFFFu)]
+    [InlineData("GSUB", 12, 0x7FFFFFFFu)]
+    public void TrueTypeFontShouldIgnoreTableOutsideFile(string tag, int field, uint value)
+    {
+        // Arrange
+        var data = IpaExGothic.Value.ToArray();
+        WriteTableRecord(data, tag, field, value);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.True(font.GetTable(tag).IsEmpty);
+        Assert.True(font.HasGlyph('A'));
+    }
+
+    // The offset is at 8 and the length is at 12
+    private static void WriteTableRecord(byte[] data, string tag, int field, uint value) =>
+        BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(12 + data.AsSpan(12).IndexOf(Encoding.ASCII.GetBytes(tag)) + field), value);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(100)]
+    [InlineData(100000)]
+    public void TrueTypeFontShouldRejectTruncatedFile(int length)
+    {
+        Assert.Throws<InvalidDataException>(() => TrueTypeFont.Load(IpaExGothic.Value[..length]));
+    }
+
+    [Theory]
+    [InlineData(new[] { 0, 0x41, 0xFFFF, 0xFFFF, 0, 5 }, "5 6 0")]
+    [InlineData(new[] { 0, 0x41, 0, 0x41, 0, 0xFFFF }, "0 0 0")]
+    [InlineData(new[] { 0, 0x41, 0, 0x41, 0xFFFF, 0xFFFF }, "0 0 0")]
+    [InlineData(new[] { 0, 0x41, 0, 0x42, 0, 5, 0, 0x42, 0, 0x43, 0, 3 }, "5 6 4")]
+    [InlineData(new[] { 0, 0x42, 0, 0x43, 0, 5, 0, 0x41, 0, 0x41, 0, 3 }, "0 5 6")]
+    [InlineData(new[] { 0, 0x41, 0, 0x43, 0, 0 }, "0 1 2")]
+    public void TrueTypeFontShouldLimitCharacterGroups(int[] groups, string expected)
+    {
+        // Arrange: the last glyph of the font is 6
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, "maxp")[4..], 7);
+        WriteWords(TestHelper.FindFontTable(data, "cmap"), [0, 1, 3, 10, 0, 12, 12, 0, 0, 16 + (groups.Length * 2), 0, 0, 0, groups.Length / 6, .. groups]);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', "ABC".Select(x => font.GetGlyphId(x))));
+        Assert.All("ABC", x => Assert.Equal(font.GetGlyphId(x) != 0, font.HasGlyph(x)));
+    }
+
+    [Theory]
+    [InlineData(0x0010)]
+    [InlineData(0x2000)]
+    public void TrueTypeFontShouldRejectTooManyCharacterGroups(int count)
+    {
+        // Arrange: the upper word of the number of groups
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, "cmap"), 0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, count, 0);
+
+        // Act / Assert
+        Assert.Throws<InvalidDataException>(() => TrueTypeFont.Load(data));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldLimitCharacterSegments()
+    {
+        // Arrange: every segment has all of the characters, and only the first one is used
+        const int count = 8000;
+        int[] segments =
+        [
+            .. Enumerable.Repeat(0xFFFE, count - 1), 0xFFFF, 0,
+            .. Enumerable.Repeat(0, count - 1), 0xFFFF,
+            .. Enumerable.Range(1, count),
+            .. Enumerable.Repeat(0, count)
+        ];
+        var data = IpaExGothic.Value.ToArray();
+        WriteWords(TestHelper.FindFontTable(data, "cmap"), [0, 1, 3, 1, 0, 12, 4, 0, 0, count * 2, 0, 0, 0, .. segments]);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert: the last glyph of the font is the largest one
+        Assert.Equal((1, 0x42, 0), (font.GetGlyphId(0), font.GetGlyphId('A'), font.GetGlyphId(font.NumGlyphs)));
+    }
+
+    [Fact]
+    public void TrueTypeFontShouldTreatBrokenOutlineAsEmpty()
+    {
+        // Arrange: "loca" is in the long format
+        var data = IpaExGothic.Value.ToArray();
+        var glyphId = TrueTypeFont.Load(data).GetGlyphId('A');
+        TestHelper.FindFontTable(data, "loca").Slice(glyphId * 4, 4).Fill(0xFF);
+
+        // Act
+        var font = TrueTypeFont.Load(data);
+
+        // Assert
+        Assert.True(font.GetGlyphData(glyphId - 1).IsEmpty);
+        Assert.True(font.GetGlyphData(glyphId).IsEmpty);
+        Assert.False(font.GetGlyphData(glyphId + 1).IsEmpty);
+    }
+
     [Fact]
     public void TrueTypeSubsetShouldKeepOnlyUsedGlyphs()
     {
@@ -277,6 +509,22 @@ public sealed class PdfInfrastructureTests
     }
 
     [Fact]
+    public void CompactFontShouldRejectMissingOperator()
+    {
+        // Arrange: the operator of the offset to the glyphs is 17
+        var data = File.ReadAllBytes(AssetPath("OysterTestCompactFont.otf"));
+        var table = TestHelper.FindFontTable(data, "CFF ");
+        var operands = TrueTypeFont.Load(data).CompactFont!.TopDictionary.First(static x => x.Operator == 17).Operands;
+        table[table.IndexOf([.. operands, (byte)17]) + operands.Length] = 5;
+
+        // Act
+        var ex = Assert.Throws<InvalidDataException>(() => TrueTypeFont.Load(data));
+
+        // Assert
+        Assert.Equal("Compact Font operator not found. operator=[17]", ex.Message);
+    }
+
+    [Fact]
     public void CompactFontSubsetShouldRemapFontDictionariesOfCidKeyedFont()
     {
         // Arrange
@@ -300,6 +548,208 @@ public sealed class PdfInfrastructureTests
         // 本 (FD 1 in the source, FD 1 here since .notdef keeps FD 0) calls local subr 1 and global subr 0
         Assert.Equal(source.Get(source.FontDictionaries[1].Subroutines!, 1).ToArray(), result.Get(result.FontDictionaries[1].Subroutines!, 1).ToArray());
         Assert.Equal(new byte[] { 11 }, result.Get(result.FontDictionaries[1].Subroutines!, 0).ToArray());
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void CompactFontSubsetShouldComposeAccentedLetter(int charsetFormat)
+    {
+        // Arrange: endchar with four operands is a letter and an accent of the standard encoding (x, y, 'A', acute)
+        var glyphs = Enumerable.Repeat("endchar", charsetFormat < 0 ? 127 : 5).ToArray();
+        var (letter, accent) = charsetFormat < 0 ? (34, 125) : (2, 3);
+        glyphs[letter] = "50 0 10 hstemhm 0 20 hintmask #C0 10 20 rmoveto -107 callgsubr hintmask #40 5 hlineto endchar";
+        glyphs[accent] = "60 0 8 hstemhm 2 4 hintmask #80 1 2 rmoveto hintmask #40 4 hlineto endchar";
+        glyphs[^1] = "70 11 12 65 194 endchar";
+        byte[] charset = charsetFormat switch
+        {
+            0 => [0, 0, 33, 0, 34, 0, 125, 0, 171],
+            1 => [1, 0, 33, 1, 0, 125, 0, 0, 171, 0],
+            2 => [2, 0, 33, 0, 1, 0, 125, 0, 0, 0, 171, 0, 0],
+            _ => []
+        };
+        var source = BuildCompactFont(charset, ["30 5 rlineto return"], glyphs);
+
+        // Act
+        var result = SubsetGlyph(source, glyphs.Length - 1);
+
+        // Assert: the hints of the accent are dropped, and it starts at (11, 12) from the origin of the letter
+        Assert.Equal(Assemble("70 0 10 hstemhm 0 20 hintmask #C0 10 20 rmoveto 30 5 rlineto hintmask #40 5 hlineto =-34 =-13 rmoveto 1 2 rmoveto 4 hlineto endchar"), result);
+    }
+
+    [Theory]
+    [InlineData("100 vmoveto 1 2 3 4 rlineto", 4, 106)]
+    [InlineData("50 100 hmoveto 1 hlineto 1 2 3 hlineto", 105, 2)]
+    [InlineData("50 10 20 rmoveto 1 hlineto", 11, 20)]
+    [InlineData("0 0 rmoveto 1 vlineto 1 2 3 4 vlineto", 6, 5)]
+    [InlineData("0 0 rmoveto 1 2 3 4 5 6 rrcurveto 1 1 1 1 1 1 1 1 1 1 1 1 rrcurveto", 15, 18)]
+    [InlineData("0 0 rmoveto 1 2 3 4 5 6 7 8 rcurveline", 16, 20)]
+    [InlineData("0 0 rmoveto 1 2 3 4 5 6 7 8 rlinecurve", 16, 20)]
+    [InlineData("0 0 rmoveto 1 2 3 4 1 2 3 4 vvcurveto", 4, 16)]
+    [InlineData("0 0 rmoveto 9 1 2 3 4 vvcurveto", 11, 8)]
+    [InlineData("0 0 rmoveto 1 2 3 4 1 2 3 4 hhcurveto", 14, 6)]
+    [InlineData("0 0 rmoveto 9 1 2 3 4 hhcurveto", 7, 12)]
+    [InlineData("0 0 rmoveto 1 2 3 4 vhcurveto", 6, 4)]
+    [InlineData("0 0 rmoveto 1 2 3 4 9 vhcurveto", 6, 13)]
+    [InlineData("0 0 rmoveto 1 2 3 4 1 2 3 4 9 vhcurveto", 18, 11)]
+    [InlineData("0 0 rmoveto 1 2 3 4 hvcurveto", 3, 7)]
+    [InlineData("0 0 rmoveto 1 2 3 4 9 hvcurveto", 12, 7)]
+    [InlineData("0 0 rmoveto 1 2 3 4 1 2 3 4 9 hvcurveto", 9, 20)]
+    [InlineData("0 0 rmoveto 1 2 3 4 5 6 7 hflex", 25, 0)]
+    [InlineData("0 0 rmoveto 1 2 3 4 5 6 7 8 9 10 11 12 50 flex", 36, 42)]
+    [InlineData("0 0 rmoveto 1 2 3 4 5 6 7 8 9 hflex1", 31, 0)]
+    [InlineData("0 0 rmoveto 5 2 5 4 5 6 5 8 5 10 9 flex1", 0, 39)]
+    [InlineData("0 0 rmoveto 5 2 5 4 5 -6 5 8 5 10 9 flex1", 34, 0)]
+    [InlineData("0 0 rmoveto 100 -1000 rlineto 200 =1.5 rlineto", 300, -998.5)]
+    public void CompactFontSubsetShouldMoveAccentFromEndOfLetter(string letter, double x, double y)
+    {
+        // Arrange
+        var source = BuildCompactFont([0, 0, 34, 0, 125, 0, 171], [], ["endchar", $"{letter} endchar", "90 1 hmoveto 2 vlineto endchar", "7 8 65 194 endchar"]);
+
+        // Act
+        var result = SubsetGlyph(source, 3);
+
+        // Assert: the width of the letter is dropped
+        var outline = letter.StartsWith("50 ", StringComparison.Ordinal) ? letter[3..] : letter;
+        Assert.Equal(Assemble(String.Create(CultureInfo.InvariantCulture, $"{outline} ={7 - x} ={8 - y} rmoveto 1 hmoveto 2 vlineto endchar")), result);
+    }
+
+    [Theory]
+    [InlineData("1 2 add hmoveto 5 vlineto endchar", "7 8 65 194 endchar")]
+    [InlineData("1 hmoveto 5 vlineto endchar", "7 8 66 194 endchar")]
+    [InlineData("1 hmoveto 5 vlineto endchar", "7 8 65 193 endchar")]
+    [InlineData("1 hmoveto 5 vlineto endchar", "8 65 194 endchar")]
+    [InlineData("1 hmoveto 5 vlineto endchar", "50 7 8 65 194 hmoveto 5 vlineto endchar")]
+    public void CompactFontSubsetShouldKeepGlyphWithoutKnownParts(string letter, string composite)
+    {
+        // Arrange
+        var source = BuildCompactFont([0, 0, 34, 0, 125, 0, 171], [], ["endchar", letter, "1 hmoveto 2 vlineto endchar", composite]);
+
+        // Act
+        var result = SubsetGlyph(source, 3);
+
+        // Assert
+        Assert.Equal(Assemble(composite), result);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    public void CompactFontSubsetShouldKeepGlyphOfFontWithoutStandardNames(byte charset, bool isCidKeyed)
+    {
+        // Arrange: the glyphs are at the same places as in the standard strings
+        string[] glyphs = [.. Enumerable.Repeat("1 hmoveto 2 vlineto endchar", 126), "7 8 65 194 endchar"];
+        var source = BuildCompactFont([charset], [], glyphs, isCidKeyed);
+
+        // Act
+        var result = SubsetGlyph(source, 126);
+
+        // Assert
+        Assert.Equal(isCidKeyed, source.IsCidKeyed);
+        Assert.Equal(Assemble("7 8 65 194 endchar"), result);
+    }
+
+    private static byte[] SubsetGlyph(CompactFont source, int glyph)
+    {
+        var subset = new CompactFontSubset(source);
+        subset.IncludeGlyph(glyph);
+        var bytes = subset.Encode();
+        var result = new CompactFont(bytes, 0, bytes.Length);
+        return result.Get(result.CharStrings, 1).ToArray();
+    }
+
+    // A charset of one byte is the number of a predefined one
+    private static CompactFont BuildCompactFont(byte[] charset, IEnumerable<string> subroutines, string[] glyphs, bool isCidKeyed = false)
+    {
+        // Header, name, top dictionary, string, global subroutines, charset, character strings, font dictionaries and their selection, private dictionary (empty)
+        byte[] header = [1, 0, 4, 1, .. BuildIndex([[.. "Test"u8]])];
+        byte[] subroutineIndexes = [.. BuildIndex([]), .. BuildIndex([.. subroutines.Select(Assemble)])];
+        var charStrings = BuildIndex([.. glyphs.Select(Assemble)]);
+        var fontDictionaries = BuildIndex([[]]);
+        var start = header.Length + BuildTopDictionary(0).Length + subroutineIndexes.Length;
+        byte[] bytes = [.. header, .. BuildTopDictionary(start), .. subroutineIndexes, .. charset, .. charStrings, .. fontDictionaries, .. new byte[1 + glyphs.Length]];
+        return new CompactFont(bytes, 0, bytes.Length);
+
+        byte[] BuildTopDictionary(int offset)
+        {
+            var end = offset + charset.Length + charStrings.Length;
+            List<CompactFontDictionaryEntry> entries =
+            [
+                CompactFontDictionaryEntry.Integers(CompactFontOperators.CharStrings, offset + charset.Length),
+                CompactFontDictionaryEntry.Integers(CompactFontOperators.Private, 0, end)
+            ];
+            if (charset.Length > 0)
+            {
+                entries.Insert(0, CompactFontDictionaryEntry.Integers(CompactFontOperators.Charset, charset.Length == 1 ? charset[0] : offset));
+            }
+
+            if (isCidKeyed)
+            {
+                entries.Insert(0, CompactFontDictionaryEntry.Integers(CompactFontOperators.RegistryOrderingSupplement, 391, 392, 0));
+                entries.Add(CompactFontDictionaryEntry.Integers(CompactFontOperators.FontDictionaryArray, end));
+                entries.Add(CompactFontDictionaryEntry.Integers(CompactFontOperators.FontDictionarySelection, end + fontDictionaries.Length));
+            }
+
+            return BuildIndex([CompactFontDictionaryEntry.Encode(entries)]);
+        }
+    }
+
+    private static byte[] BuildIndex(byte[][] items)
+    {
+        if (items.Length == 0)
+        {
+            return [0, 0];
+        }
+
+        var result = new List<byte> { (byte)(items.Length >> 8), (byte)items.Length, 2, 0, 1 };
+        var offset = 1;
+        foreach (var item in items)
+        {
+            offset += item.Length;
+            result.AddRange([(byte)(offset >> 8), (byte)offset]);
+        }
+
+        return [.. result, .. items.SelectMany(static x => x)];
+    }
+
+    // Type 2 character string: numbers, "=" a 16.16 number, "#" a hint mask byte
+    private static byte[] Assemble(string source)
+    {
+        var result = new List<byte>();
+        foreach (var token in source.Split(' '))
+        {
+            if (CharStringOperators.TryGetValue(token, out var code))
+            {
+                result.AddRange(code);
+            }
+            else if (token[0] == '#')
+            {
+                result.Add(Byte.Parse(token.AsSpan(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+            }
+            else if (token[0] == '=')
+            {
+                var bytes = new byte[5];
+                bytes[0] = 255;
+                BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(1), (int)Math.Round(Double.Parse(token.AsSpan(1), CultureInfo.InvariantCulture) * 65536d));
+                result.AddRange(bytes);
+            }
+            else
+            {
+                var number = Int32.Parse(token, CultureInfo.InvariantCulture);
+                result.AddRange(number switch
+                {
+                    >= -107 and <= 107 => [(byte)(number + 139)],
+                    >= 108 and <= 1131 => [(byte)(((number - 108) >> 8) + 247), (byte)(number - 108)],
+                    >= -1131 and <= -108 => [(byte)(((-number - 108) >> 8) + 251), (byte)(-number - 108)],
+                    _ => (byte[])[28, (byte)(number >> 8), (byte)(number & 0xFF)]
+                });
+            }
+        }
+
+        return [.. result];
     }
 
     [Theory]
@@ -533,7 +983,7 @@ public sealed class PdfInfrastructureTests
                 () => page.Scale(0.5),
                 () => page.ClipRect(10, 10, 20, 5),
                 () => page.FillRects(PdfColor.Black, [new ReportRect { X = 10, Y = 10, Width = 20, Height = 5 }]),
-                () => page.StrokeLine(PdfColor.Black, 1, [2, 1], 10, 10, 30, 10),
+                () => page.StrokeLine(PdfColor.Black, 1, [2, 1], 0, 10, 10, 30, 10),
                 () => page.DrawImage(9, 10, 10, 20, 5)
             ];
             foreach (var operation in operations)
@@ -718,6 +1168,74 @@ public sealed class PdfInfrastructureTests
     }
 
     [Fact]
+    public void PdfDocumentWriterShouldWriteWidthOfMissingGlyph()
+    {
+        // Act: the glyph of the letter "z" is not in the font
+        var pdf = WritePdf(compress: false, font: File.ReadAllBytes(AssetPath("OysterTestCompactFont.otf")), draw: static (page, font) =>
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 0, 60, "zA"));
+
+        // Assert: the missing glyph is not copied as a letter
+        var content = Encoding.Latin1.GetString(pdf);
+        Assert.Contains("/W [0 [500 600]]", content, StringComparison.Ordinal);
+        Assert.Contains("1 beginbfchar\n<0001> <0041>\nendbfchar", content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PdfDocumentWriterShouldWriteFractionalWidths()
+    {
+        // Arrange
+        var font = TrueTypeFont.Load(IpaExGothic.Value);
+        var expected = String.Join(' ', "iあA".Select(x => (font.GetAdvanceWidth(font.GetGlyphId(x)) / 2.048d).ToString("0.###", CultureInfo.InvariantCulture)));
+
+        // Act
+        var pdf = WritePdf(compress: false, draw: static (page, font) =>
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 0, 60, "iあA"));
+
+        // Assert
+        Assert.Contains($"/W [1 [{expected}]]", Encoding.Latin1.GetString(pdf), StringComparison.Ordinal);
+        Assert.Contains('.', expected);
+    }
+
+    [Theory]
+    [InlineData("O #(あ)/é%~!", "O_#23#28#E3#81#82#29#2F#C3#A9#25~!")]
+    [InlineData("<[{}]>!~#%/", "#3C#5B#7B#7D#5D#3E!~#23#25#2F")]
+    public void PdfDocumentWriterShouldEscapeFontName(string value, string expected)
+    {
+        // Arrange: the name for Windows is replaced by one of the same length
+        var data = IpaExGothic.Value.ToArray();
+        var name = TestHelper.FindFontTable(data, "name");
+        var original = Encoding.BigEndianUnicode.GetBytes("IPAexGothic");
+        for (var index = name.IndexOf(original); index >= 0; index = name.IndexOf(original))
+        {
+            Encoding.BigEndianUnicode.GetBytes(value, name[index..]);
+        }
+
+        // Act
+        var pdf = WritePdf(compress: false, font: data, draw: static (page, font) =>
+            page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 0, 60, "A"));
+
+        // Assert
+        var content = Encoding.Latin1.GetString(pdf);
+        Assert.Equal(3, content.Split($"+{expected} ").Length - 1);
+    }
+
+    [Fact]
+    public void PdfDocumentWriterShouldReportNameOfBrokenFont()
+    {
+        // Arrange: the letter is made of a glyph which is not in the font
+        var data = IpaExGothic.Value.ToArray();
+        var font = TrueTypeFont.Load(data);
+        data.AsSpan().Overlaps(font.GetGlyphData(font.GetGlyphId('A')), out var offset);
+        WriteWords(data.AsSpan(offset), 0xFFFF, 0, 0, 0, 0, 0, 0xFFFF);
+
+        // Act
+        var ex = Assert.Throws<InvalidDataException>(() => WritePdf(false, static (page, font) => page.ShowText(new PdfTextStyle(font, 12, PdfColor.Black, 0), 20, 60, "A"), data));
+
+        // Assert
+        Assert.Equal("Invalid font data. name=[IPAexGothic]", ex.Message);
+    }
+
+    [Fact]
     public void PdfDocumentWriterShouldNotEmbedUnusedFont()
     {
         // Act
@@ -805,6 +1323,184 @@ public sealed class PdfInfrastructureTests
         Assert.Equal(new byte[] { 0, 255 }, image.Alpha);
     }
 
+    [Theory]
+    [InlineData(SKPngEncoderFilterFlags.Sub)]
+    [InlineData(SKPngEncoderFilterFlags.Up)]
+    [InlineData(SKPngEncoderFilterFlags.Avg)]
+    [InlineData(SKPngEncoderFilterFlags.Paeth)]
+    public void PngDecoderShouldApplyRowFilter(SKPngEncoderFilterFlags filter)
+    {
+        // Arrange
+        static byte[] Pixel(int i) => [(byte)(i * 37), (byte)(i * i), (byte)(i * 101), (byte)(i | 1)];
+        var pixels = Enumerable.Range(0, 7 * 5).SelectMany(Pixel).ToArray();
+        using var bitmap = new SKBitmap(new SKImageInfo(7, 5, SKColorType.Rgba8888, SKAlphaType.Unpremul));
+        pixels.CopyTo(bitmap.GetPixelSpan());
+        using var pixmap = bitmap.PeekPixels();
+        using var data = pixmap.Encode(new SKPngEncoderOptions(filter, 6))!;
+
+        // Act
+        var image = PngDecoder.Decode(data.ToArray());
+
+        // Assert
+        Assert.Equal(pixels.Chunk(4).SelectMany(static x => x[..3]), image.Color);
+        Assert.Equal(pixels.Chunk(4).Select(static x => x[3]), image.Alpha);
+    }
+
+    [Theory]
+    [InlineData(1, "A580", "FF00FF0000FF00FFFF")]
+    [InlineData(2, "1BC0", "0055AAFFFF")]
+    [InlineData(4, "08F0", "0088FF")]
+    public void PngDecoderShouldReadPackedSamples(int depth, string row, string expected)
+    {
+        // Arrange
+        var samplesPerByte = 8 / depth;
+        var bytes = Convert.FromHexString(row);
+        var png = BuildPng(expected.Length / 2, 1, colorType: 0, depth, interlaced: false, (x, _) => x % samplesPerByte == 0 ? [bytes[x / samplesPerByte]] : []);
+
+        // Act
+        var image = PngDecoder.Decode(png);
+
+        // Assert
+        Assert.Equal(expected, Convert.ToHexString(image.Color));
+    }
+
+    [Fact]
+    public void PngDecoderShouldReadPackedPaletteWithTransparency()
+    {
+        // Arrange
+        var png = BuildPng(3, 1, colorType: 3, depth: 4, interlaced: false, static (x, _) => x switch { 0 => [0x20], 2 => [0x10], _ => [] }, palette: [1, 2, 3, 4, 5, 6, 7, 8, 9], transparency: [10, 20]);
+
+        // Act
+        var image = PngDecoder.Decode(png);
+
+        // Assert: the entries without transparency are opaque
+        Assert.Equal(new byte[] { 7, 8, 9, 1, 2, 3, 4, 5, 6 }, image.Color);
+        Assert.Equal(new byte[] { 255, 10, 20 }, image.Alpha);
+    }
+
+    [Theory]
+    [InlineData(8, "1020 3040")]
+    [InlineData(16, "10012002 30034004")]
+    public void PngDecoderShouldReadGrayWithAlpha(int depth, string pixels)
+    {
+        // Arrange
+        var values = pixels.Split(' ').Select(Convert.FromHexString).ToArray();
+        var png = BuildPng(2, 1, colorType: 4, depth, interlaced: false, (x, _) => values[x]);
+
+        // Act
+        var image = PngDecoder.Decode(png);
+
+        // Assert
+        Assert.Equal(1, image.Colors);
+        Assert.Equal("1030", Convert.ToHexString(image.Color));
+        Assert.Equal("2040", Convert.ToHexString(image.Alpha!));
+    }
+
+    [Theory]
+    [InlineData(0, 8, "10 20 30", "0020", "FF00FF")]
+    [InlineData(0, 16, "1001 2002 2001", "2002", "FF00FF")]
+    [InlineData(2, 8, "010203 010204 090203 010903", "000100020003", "00FFFFFF")]
+    public void PngDecoderShouldApplyTransparentColor(int colorType, int depth, string pixels, string transparency, string expected)
+    {
+        // Arrange
+        var values = pixels.Split(' ').Select(Convert.FromHexString).ToArray();
+        var png = BuildPng(values.Length, 1, colorType, depth, interlaced: true, (x, _) => values[x], transparency: Convert.FromHexString(transparency));
+
+        // Act
+        var image = PngDecoder.Decode(png);
+
+        // Assert
+        Assert.Equal(expected, Convert.ToHexString(image.Alpha!));
+    }
+
+    [Theory]
+    [InlineData(0, 8, null, "/BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns 2 >>")]
+    [InlineData(0, 16, "0102", "/BitsPerComponent 16 /ColorSpace /DeviceGray /Mask [258 258] /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 16 /Columns 2 >>")]
+    [InlineData(2, 8, "000100020003", "/BitsPerComponent 8 /ColorSpace /DeviceRGB /Mask [1 1 2 2 3 3] /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 2 >>")]
+    [InlineData(3, 8, null, "/BitsPerComponent 8 /ColorSpace [/Indexed /DeviceRGB 1 <010203040506>] /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns 2 >>")]
+    public void PdfImageWriterShouldPassPngWithoutDecoding(int colorType, int depth, string? transparency, string expected)
+    {
+        // Arrange
+        var sampleSize = (colorType == 2 ? 3 : 1) * depth / 8;
+        var png = BuildPng(2, 3, colorType, depth, interlaced: false, (_, _) => new byte[sampleSize], colorType == 3 ? [1, 2, 3, 4, 5, 6] : null, transparency is null ? null : Convert.FromHexString(transparency), idatChunks: 2);
+        using var output = new MemoryStream();
+        var writer = new PdfDocumentWriter(output, compress: true);
+
+        // Act
+        var image = PdfImageWriter.Write(writer, png);
+
+        // Assert
+        Assert.Equal((2, 3), (image.Width, image.Height));
+        var text = Encoding.Latin1.GetString(output.ToArray());
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        using var inflated = new MemoryStream();
+        using (var stream = new ZLibStream(new MemoryStream(Encoding.Latin1.GetBytes(text[(text.IndexOf("stream\n", StringComparison.Ordinal) + "stream\n".Length)..])), CompressionMode.Decompress))
+        {
+            stream.CopyTo(inflated);
+        }
+
+        Assert.Equal(new byte[3 * (1 + (2 * sampleSize))], inflated.ToArray());
+    }
+
+    [Fact]
+    public void BmpDecoderShouldReadTopDownRows()
+    {
+        // Arrange: two rows of one pixel
+        var bmp = BuildBmp(40, 32, 0, [], [0x00FF0000, 0x000000FF]);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(18), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(22), 2);
+        var bottomUp = BmpDecoder.Decode(bmp);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(22), -2);
+
+        // Act
+        var topDown = BmpDecoder.Decode(bmp);
+
+        // Assert
+        Assert.Equal("0000FFFF0000", Convert.ToHexString(bottomUp.Color));
+        Assert.Equal("FF00000000FF", Convert.ToHexString(topDown.Color));
+        Assert.Equal((1, 2), (topDown.Width, topDown.Height));
+    }
+
+    [Theory]
+    [InlineData(1, "A580", "A00000 000000 A00000 000000 000000 A00000 000000 A00000 A00000")]
+    [InlineData(4, "01A0", "000000 010000 0A0000")]
+    public void BmpDecoderShouldReadPackedPalette(int bitsPerPixel, string row, string expected)
+    {
+        // Arrange: the red of each entry is its index, or A0 for the second entry of two
+        var count = 1 << bitsPerPixel;
+        var bmp = BuildBmp(40, 32, 0, [], new uint[count + 1]);
+        for (var i = 0; i < count; i++)
+        {
+            bmp[54 + (i * 4) + 2] = (byte)(bitsPerPixel == 1 ? i * 0xA0 : i);
+        }
+
+        var dataOffset = 54 + (count * 4);
+        Convert.FromHexString(row).CopyTo(bmp, dataOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(10), dataOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(18), expected.Split(' ').Length);
+        BinaryPrimitives.WriteInt16LittleEndian(bmp.AsSpan(28), (short)bitsPerPixel);
+
+        // Act
+        var image = BmpDecoder.Decode(bmp);
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', image.Color.Chunk(3).Select(Convert.ToHexString)));
+    }
+
+    [Theory]
+    [InlineData(8, 1)]
+    [InlineData(4, 2)]
+    [InlineData(24, 4)]
+    [InlineData(2, 0)]
+    public void BmpDecoderShouldRejectUnsupportedLayout(int bitsPerPixel, int compression)
+    {
+        // Arrange
+        var bmp = BuildBmp(40, bitsPerPixel, compression, [], [0]);
+
+        // Act / Assert
+        Assert.Throws<NotSupportedException>(() => BmpDecoder.Decode(bmp));
+    }
+
     [Fact]
     public void BmpDecoderShouldDecodeTrueColorAndPalette()
     {
@@ -822,6 +1518,125 @@ public sealed class PdfInfrastructureTests
         Assert.Equal(expected, palette.Color);
     }
 
+    [Theory]
+    [InlineData(32, 0, new uint[] { }, new uint[] { 0x00FF0000, 0x0000FF00, 0x000000FF }, "FF0000 00FF00 0000FF")]
+    [InlineData(32, 3, new[] { 0x00FF0000u, 0x0000FF00u, 0x000000FFu }, new uint[] { 0x00FF0000, 0x0000FF00, 0x000000FF }, "FF0000 00FF00 0000FF")]
+    [InlineData(32, 3, new[] { 0x000000FFu, 0x0000FF00u, 0x00FF0000u }, new uint[] { 0x000000FF, 0x0000FF00, 0x00FF0000 }, "FF0000 00FF00 0000FF")]
+    [InlineData(32, 3, new[] { 0xFF000000u, 0x00FF0000u, 0x0000FF00u }, new uint[] { 0xFF000000, 0x00FF0000, 0x0000FF00 }, "FF0000 00FF00 0000FF")]
+    [InlineData(32, 3, new[] { 0x3FF00000u, 0x000FFC00u, 0x000003FFu }, new uint[] { 0x3FF00000, 0x00080000, 0x00000200 }, "FF0000 008000 000080")]
+    [InlineData(16, 0, new uint[] { }, new uint[] { 0x7C00, 0x03E0, 0x0010 }, "FF0000 00FF00 000084")]
+    [InlineData(16, 3, new[] { 0xF800u, 0x07E0u, 0x001Fu }, new uint[] { 0xF800, 0x0400, 0x0010 }, "FF0000 008200 000084")]
+    [InlineData(16, 3, new[] { 0xF800u, 0x07E0u, 0x0000u }, new uint[] { 0xFFFF, 0x0000, 0x001F }, "FFFF00 000000 000000")]
+    public void BmpDecoderShouldReadColorMasks(int bitsPerPixel, int compression, uint[] masks, uint[] pixels, string expected)
+    {
+        // Act
+        var image = BmpDecoder.Decode(BuildBmp(40, bitsPerPixel, compression, masks, pixels));
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', image.Color.Chunk(3).Select(Convert.ToHexString)));
+        Assert.Null(image.Alpha);
+    }
+
+    [Theory]
+    [InlineData(124, 32, new[] { 0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u }, new[] { 0x8014283Cu, 0x0000FF0Au }, "3C2814 0AFF00", "8000")]
+    [InlineData(124, 32, new[] { 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u }, new[] { 0x8014283Cu, 0x0000FF0Au }, "14283C 00FF0A", "8000")]
+    [InlineData(124, 32, new[] { 0xFF000000u, 0x00FF0000u, 0x0000FF00u, 0x000000FFu }, new[] { 0x8014283Cu, 0x0000FF0Au }, "801428 0000FF", "3C0A")]
+    [InlineData(56, 16, new[] { 0x7C00u, 0x03E0u, 0x001Fu, 0x8000u }, new[] { 0xFC00u, 0x03E0u }, "FF0000 00FF00", "FF00")]
+    public void BmpDecoderShouldReadAlphaMask(int headerSize, int bitsPerPixel, uint[] masks, uint[] pixels, string expected, string expectedAlpha)
+    {
+        // Act: the masks are in the header
+        var image = BmpDecoder.Decode(BuildBmp(headerSize, bitsPerPixel, 3, masks, pixels));
+
+        // Assert
+        Assert.Equal(expected, String.Join(' ', image.Color.Chunk(3).Select(Convert.ToHexString)));
+        Assert.Equal(expectedAlpha, Convert.ToHexString(image.Alpha!));
+    }
+
+    [Fact]
+    public void BmpDecoderShouldRejectImageLargerThanData()
+    {
+        // Arrange
+        var bmp = BuildBmp(40, 32, 0, [], [0, 0]);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(22), 1000);
+
+        // Act / Assert
+        Assert.Throws<InvalidDataException>(() => BmpDecoder.Decode(bmp));
+    }
+
+    // The pixels are in one row
+    private static byte[] BuildBmp(int headerSize, int bitsPerPixel, int compression, uint[] masks, uint[] pixels)
+    {
+        var dataOffset = 14 + Math.Max(headerSize, 40 + (masks.Length * 4));
+        var bytesPerPixel = bitsPerPixel / 8;
+        var bmp = new byte[dataOffset + (((pixels.Length * bytesPerPixel) + 3) & ~3)];
+        "BM"u8.CopyTo(bmp);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(10), dataOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(14), headerSize);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(18), pixels.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(22), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(bmp.AsSpan(28), (short)bitsPerPixel);
+        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(30), compression);
+        for (var i = 0; i < masks.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bmp.AsSpan(54 + (i * 4)), masks[i]);
+        }
+
+        for (var i = 0; i < pixels.Length; i++)
+        {
+            for (var j = 0; j < bytesPerPixel; j++)
+            {
+                bmp[dataOffset + (i * bytesPerPixel) + j] = (byte)(pixels[i] >> (j * 8));
+            }
+        }
+
+        return bmp;
+    }
+
+    [Theory]
+    [InlineData("FF")]
+    [InlineData("FFFF")]
+    [InlineData("FFFFFFFFFF")]
+    [InlineData("FF00")]
+    public void PdfImageWriterShouldSkipFillBytesOfJpeg(string value)
+    {
+        // Arrange: a comment and the frame header, with fill bytes before the markers
+        var fill = Convert.FromHexString(value);
+        byte[] jpeg = [0xFF, 0xD8, .. fill, 0xFF, 0xFE, 0, 4, 1, 2, .. fill, 0xFF, 0xC0, 0, 11, 8, 0, 3, 0, 5, 1, 1, 0x11, 0, 0xFF, 0xD9];
+        using var output = new MemoryStream();
+        var writer = new PdfDocumentWriter(output, compress: true);
+
+        // Act
+        var image = PdfImageWriter.Write(writer, jpeg);
+
+        // Assert
+        Assert.Equal((5, 3), (image.Width, image.Height));
+        Assert.Contains("/ColorSpace /DeviceGray", Encoding.Latin1.GetString(output.ToArray()), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0xC0, 1, false, "/DeviceGray /Filter")]
+    [InlineData(0xC0, 3, false, "/DeviceRGB /Filter")]
+    [InlineData(0xC0, 3, true, "/DeviceRGB /Filter")]
+    [InlineData(0xC2, 3, false, "/DeviceRGB /Filter")]
+    [InlineData(0xC0, 4, false, "/DeviceCMYK /Filter")]
+    [InlineData(0xC0, 4, true, "/DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /Filter")]
+    [InlineData(0xC2, 4, true, "/DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /Filter")]
+    public void PdfImageWriterShouldWriteColorSpaceOfJpeg(int frame, int components, bool isAdobe, string expected)
+    {
+        // Arrange: the Huffman table before the frame header is not a frame
+        byte[] adobe = isAdobe ? [0xFF, 0xEE, 0, 14, .. "Adobe"u8, 0, 100, 0, 0, 0, 0, 2] : [];
+        byte[] jpeg = [0xFF, 0xD8, .. adobe, 0xFF, 0xC4, 0, 9, 8, 0, 9, 0, 9, 4, 0, 0xFF, (byte)frame, 0, (byte)(8 + (components * 3)), 8, 1, 3, 2, 5, (byte)components, .. new byte[components * 3], 0xFF, 0xD9];
+        using var output = new MemoryStream();
+        var writer = new PdfDocumentWriter(output, compress: true);
+
+        // Act
+        var image = PdfImageWriter.Write(writer, jpeg);
+
+        // Assert
+        Assert.Equal((0x205, 0x103), (image.Width, image.Height));
+        Assert.Contains($"/BitsPerComponent 8 /ColorSpace {expected} /DCTDecode", Encoding.Latin1.GetString(output.ToArray()), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void GifDecoderShouldDecodeTransparency()
     {
@@ -834,6 +1649,36 @@ public sealed class PdfInfrastructureTests
         // Assert
         Assert.Equal(new byte[] { 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 255 }, image.Color);
         Assert.Equal(new byte[] { 0, 255, 255, 255, 255, 255 }, image.Alpha);
+    }
+
+    [Fact]
+    public void PngDecoderShouldRejectSizeLargerThanData()
+    {
+        // Arrange
+        var png = BuildPng(5, 4, colorType: 6, depth: 8, interlaced: false, static (_, _) => [1, 2, 3, 4]);
+        BinaryPrimitives.WriteInt32BigEndian(png.AsSpan(16), 4096);
+        BinaryPrimitives.WriteInt32BigEndian(png.AsSpan(20), 4096);
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+
+        // Act
+        Assert.Throws<InvalidDataException>(() => PngDecoder.Decode(png));
+
+        // Assert: 128 MB of samples would be needed
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - allocated, 0, 1_000_000);
+    }
+
+    [Theory]
+    [InlineData("FFD8FFFFFFFFFFFF")]
+    [InlineData("FFD8FFC0000B0800")]
+    [InlineData("FFD8FFFE00040102FFD9")]
+    public void PdfImageWriterShouldRejectBrokenJpeg(string value)
+    {
+        // Arrange
+        var jpeg = Convert.FromHexString(value);
+        var writer = new PdfDocumentWriter(Stream.Null, compress: true);
+
+        // Act / Assert
+        Assert.Throws<InvalidDataException>(() => PdfImageWriter.Write(writer, jpeg));
     }
 
     [Fact]
@@ -881,11 +1726,203 @@ public sealed class PdfInfrastructureTests
         }
     }
 
+    [Theory]
+    [InlineData("Oyster", false, false, "Regular")]
+    [InlineData("Oyster", true, false, "Bold")]
+    [InlineData("Oyster", false, true, "Regular")]
+    [InlineData("Oyster Light", false, false, "Light")]
+    [InlineData("Oyster Light", true, false, "Light")]
+    [InlineData("Oyster Black", true, false, "Black")]
+    public void SystemFontCatalogShouldPreferNameOfFace(string family, bool bold, bool italic, string expected)
+    {
+        // Act: the light and black faces are also in the family by the typographic name
+        var result = ResolveFace(
+            family,
+            bold,
+            italic,
+            ("Black", BuildNamedFont("Oyster Black", "Oyster", 900, isBold: true)),
+            ("Bold", BuildNamedFont("Oyster", null, 700, isBold: true)),
+            ("Light", BuildNamedFont("Oyster Light", "Oyster", 300)),
+            ("LightItalic", BuildNamedFont("Oyster Light", "Oyster", 300, isItalic: true)),
+            ("Regular", BuildNamedFont("Oyster", null, 400)));
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData(false, false, false, "A")]
+    [InlineData(false, true, false, "B")]
+    [InlineData(false, false, true, "C")]
+    [InlineData(false, true, true, "B")]
+    [InlineData(true, false, false, "A")]
+    [InlineData(true, true, false, "B")]
+    [InlineData(true, false, true, "C")]
+    [InlineData(true, true, true, "B")]
+    public void SystemFontCatalogShouldPreferStyle(bool isSelection, bool bold, bool italic, string expected)
+    {
+        // Act: the style is in the "head" table or in the selection flags of the "OS/2" table, and there is no face for bold italic
+        var result = ResolveFace(
+            "Oyster",
+            bold,
+            italic,
+            ("A", BuildNamedFont("Oyster", null, 400, isSelection: isSelection)),
+            ("B", BuildNamedFont("Oyster", null, 400, isBold: true, isSelection: isSelection)),
+            ("C", BuildNamedFont("Oyster", null, 400, isItalic: true, isSelection: isSelection)));
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData(false, "Medium")]
+    [InlineData(true, "ExtraBold")]
+    public void SystemFontCatalogShouldPreferClosestWeight(bool bold, string expected)
+    {
+        // Act
+        var result = ResolveFace(
+            "Oyster",
+            bold,
+            false,
+            ("Black", BuildNamedFont("Oyster Black", "Oyster", 950, isBold: true)),
+            ("ExtraBold", BuildNamedFont("Oyster ExtraBold", "Oyster", 750, isBold: true)),
+            ("Light", BuildNamedFont("Oyster Light", "Oyster", 250)),
+            ("Medium", BuildNamedFont("Oyster Medium", "Oyster", 500)),
+            ("SemiBold", BuildNamedFont("Oyster SemiBold", "Oyster", 600, isBold: true)));
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void SystemFontCatalogShouldPreferNormalWidth()
+    {
+        // Act
+        var result = ResolveFace(
+            "Oyster",
+            false,
+            false,
+            ("Condensed", BuildNamedFont("Oyster Condensed", "Oyster", 400, width: 3)),
+            ("Normal", BuildNamedFont("Oyster Book", "Oyster", 400)),
+            ("Wide", BuildNamedFont("Oyster Wide", "Oyster", 400, width: 7)));
+
+        // Assert
+        Assert.Equal("Normal", result);
+    }
+
+    [Theory]
+    [InlineData(8, 0xFFFFFFFFu)]
+    [InlineData(8, 0x40000001u)]
+    [InlineData(8, 0x1FFFFFFFu)]
+    [InlineData(56, 0xFFFFFFFFu)]
+    [InlineData(56, 0x7FFFFFFFu)]
+    public void SystemFontCatalogShouldSkipBrokenFile(int offset, uint value)
+    {
+        // Arrange: the number of faces of a collection, or the length of the "name" table
+        var broken = BuildNamedFont("Oyster", null, 400);
+        if (offset == 8)
+        {
+            "ttcf"u8.CopyTo(broken);
+        }
+
+        BinaryPrimitives.WriteUInt32BigEndian(broken.AsSpan(offset), value);
+
+        // Act
+        var result = ResolveFace("Oyster", false, false, ("Broken", broken), ("Regular", BuildNamedFont("Oyster", null, 400)));
+
+        // Assert
+        Assert.Equal("Regular", result);
+    }
+
+    [Fact]
+    public void SystemFontCatalogShouldIgnoreTableOutsideFile()
+    {
+        // Arrange: the offset of the "OS/2" table
+        var font = BuildNamedFont("Oyster", null, 400);
+        BinaryPrimitives.WriteInt32BigEndian(font.AsSpan(20), Int32.MaxValue);
+
+        // Act
+        var result = ResolveFace("Oyster", false, false, ("Regular", font));
+
+        // Assert
+        Assert.Equal("Regular", result);
+    }
+
+    private static string? ResolveFace(string family, bool bold, bool italic, params (string Name, byte[] Font)[] fonts)
+    {
+        var directory = Directory.CreateTempSubdirectory("oyster-fonts-");
+        try
+        {
+            foreach (var (name, font) in fonts)
+            {
+                File.WriteAllBytes(Path.Combine(directory.FullName, $"{name}.ttf"), font);
+            }
+
+            return new SystemFontCatalog([directory.FullName]).TryResolve(family, bold, italic, out var face, out _, out _) ? Path.GetFileNameWithoutExtension(face.Path) : null;
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    // Only the tables which are read for the catalog
+    private static byte[] BuildNamedFont(string family, string? typographicFamily, int weight, bool isBold = false, int width = 5, bool isItalic = false, bool isSelection = false)
+    {
+        var os2 = new byte[78];
+        WriteWords(os2.AsSpan(4), weight, width);
+        var head = new byte[54];
+        if (isSelection)
+        {
+            WriteWords(os2.AsSpan(62), (isBold ? 0x20 : 0) | (isItalic ? 0x01 : 0));
+        }
+        else
+        {
+            WriteWords(head.AsSpan(44), (isBold ? 1 : 0) | (isItalic ? 2 : 0));
+        }
+
+        (int Id, string Value)[] names = [(1, family), .. typographicFamily is null ? [] : new[] { (16, typographicFamily) }];
+        var name = new byte[6 + (names.Length * 12) + (names.Sum(static x => x.Value.Length) * 2)];
+        WriteWords(name, 0, names.Length, 6 + (names.Length * 12));
+        var offset = 0;
+        for (var i = 0; i < names.Length; i++)
+        {
+            var value = Encoding.BigEndianUnicode.GetBytes(names[i].Value);
+            WriteWords(name.AsSpan(6 + (i * 12)), 3, 1, 0x409, names[i].Id, value.Length, offset);
+            value.CopyTo(name.AsSpan(6 + (names.Length * 12) + offset));
+            offset += value.Length;
+        }
+
+        using var output = new MemoryStream();
+        output.Write([0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]);
+        var position = 12 + (3 * 16);
+        foreach (var (tag, table) in new[] { ("OS/2", os2), ("head", head), ("name", name) })
+        {
+            var record = new byte[16];
+            Encoding.ASCII.GetBytes(tag, record);
+            BinaryPrimitives.WriteInt32BigEndian(record.AsSpan(8), position);
+            BinaryPrimitives.WriteInt32BigEndian(record.AsSpan(12), table.Length);
+            output.Write(record);
+            position += table.Length;
+        }
+
+        output.Write([.. os2, .. head, .. name]);
+        return output.ToArray();
+    }
+
     //--------------------------------------------------------------------------------
     // Helper
     //--------------------------------------------------------------------------------
 
     private static string AssetPath(string fileName) => Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
+
+    private static void WriteWords(Span<byte> destination, params ReadOnlySpan<int> values)
+    {
+        for (var i = 0; i < values.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(destination[(i * 2)..], (ushort)values[i]);
+        }
+    }
 
     private static byte[] WritePdf(bool compress, Action<PdfPageCanvas, TrueTypeFont> draw, byte[]? font = null)
     {

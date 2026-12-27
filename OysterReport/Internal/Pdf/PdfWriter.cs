@@ -1,9 +1,11 @@
 namespace OysterReport.Internal.Pdf;
 
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 
@@ -14,7 +16,7 @@ internal sealed class PdfDocumentWriter
     private readonly CompressionLevel compressionLevel;
     private long position;
 
-    // Two 64-bit FNV-1a style lanes over the written bytes; the file ID only needs to be stable and unlikely to collide
+    // Two 64-bit lanes over the written bytes; the file ID only needs to be stable and unlikely to collide
     private ulong hashLow = 0xCBF29CE484222325UL;
     private ulong hashHigh = 0x84222325CBF29CE4UL;
     private readonly List<long> offsets = [0];
@@ -200,13 +202,19 @@ internal sealed class PdfDocumentWriter
     private void WriteBytes(ReadOnlySpan<byte> bytes)
     {
         output.Write(bytes);
-        foreach (var b in bytes)
+        position += bytes.Length;
+
+        var (low, high) = (hashLow, hashHigh);
+        while (!bytes.IsEmpty)
         {
-            hashLow = (hashLow ^ b) * 0x100000001B3UL;
-            hashHigh = (hashHigh ^ b) * 0x9E3779B97F4A7C15UL;
+            var length = bytes.Length >= sizeof(ulong) ? sizeof(ulong) : 1;
+            var value = length == 1 ? bytes[0] : BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+            low = BitOperations.RotateLeft(low ^ value, 29) * 0x9E3779B97F4A7C15UL;
+            high = BitOperations.RotateLeft(high ^ value, 47) * 0xC2B2AE3D27D4EB4FUL;
+            bytes = bytes[length..];
         }
 
-        position += bytes.Length;
+        (hashLow, hashHigh) = (low, high);
     }
 }
 
@@ -279,6 +287,19 @@ internal sealed class PdfPageCanvas
     {
         CloseFill();
         Op(Content, $"{scale} 0 0 {scale} 0 {Height * (1d - scale)} cm");
+    }
+
+    public void Slant(bool isHorizontal, double x, double y)
+    {
+        CloseFill();
+        if (isHorizontal)
+        {
+            Op(Content, $"1 0 1 1 {-Y(y)} 0 cm");
+        }
+        else
+        {
+            Op(Content, $"1 1 0 1 0 {-x} cm");
+        }
     }
 
     private double Y(double y) => Height - y;
@@ -404,7 +425,7 @@ internal sealed class PdfPageCanvas
         Op(Content, $"{x} {Y(y + h)} {w} {h} re f");
     }
 
-    public void StrokeLine(PdfColor color, double width, ReadOnlySpan<double> dash, double x1, double y1, double x2, double y2)
+    public void StrokeLine(PdfColor color, double width, ReadOnlySpan<double> dash, double phase, double x1, double y1, double x2, double y2)
     {
         Save();
         SetStroke(color);
@@ -417,10 +438,10 @@ internal sealed class PdfPageCanvas
                 Content.Write((byte)' ');
             }
 
-            Content.WriteNumber(dash[i]);
+            Content.WriteNumber(dash[i] * width);
         }
 
-        Op(Content, $"]0 d {x1} {Y(y1)} m {x2} {Y(y2)} l S");
+        Op(Content, $"]{phase} d {x1} {Y(y1)} m {x2} {Y(y2)} l S");
         Restore();
     }
 
@@ -601,6 +622,8 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
     private const int CodeLength = 4;
     private const int AsciiCount = 128;
 
+    private static readonly SearchValues<char> NameCharacters = SearchValues.Create("!\"$&'*+,-.0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ\\^_`abcdefghijklmnopqrstuvwxyz|~");
+
     private readonly IFontSubset subset = font.CompactFont is { } compactFont ? new CompactFontSubset(compactFont) : new TrueTypeSubset(font);
     private readonly List<(int Width, int CodePoint)> codes = [];
     private readonly ushort[] asciiCodes = new ushort[AsciiCount];
@@ -673,19 +696,7 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
 
         if (codes[code].Width < 0)
         {
-            codes[code] = (Font.GetAdvanceWidth(gid) * 1000 / Font.UnitsPerEm, codePoint);
-        }
-    }
-
-    private IEnumerable<(int Code, int Width, int CodePoint)> UsedCodes()
-    {
-        for (var code = 1; code < codes.Count; code++)
-        {
-            var (width, codePoint) = codes[code];
-            if (width >= 0)
-            {
-                yield return (code, width, codePoint);
-            }
+            codes[code] = (Font.GetAdvanceWidth(gid), codePoint);
         }
     }
 
@@ -695,7 +706,7 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
         var descent = -Font.CellDescent * scale;
         var fontFileId = doc.Reserve();
         string fontFileKey;
-        var fontData = subset.Encode();
+        var fontData = EncodeSubset();
         if (Font.IsCompactFont)
         {
             doc.WriteStream(fontFileId, "/Subtype /CIDFontType0C", fontData);
@@ -725,7 +736,7 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
         }
 
         var tag = string.Concat(Enumerable.Range(0, 6).Select(i => (char)('A' + (((Id * 7) + (i * 3)) % 26))));
-        var baseFont = $"{tag}+{Font.PostScriptName.Replace(' ', '_')}";
+        var baseFont = $"{tag}+{EscapeName(Font.PostScriptName)}";
 
         var descriptorId = doc.Reserve();
         doc.WriteObject(descriptorId, string.Create(CultureInfo.InvariantCulture,
@@ -734,18 +745,55 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
             $"/ItalicAngle {Font.ItalicAngle:0.###} /Ascent {Font.CellAscent * scale:0.###} /Descent {descent:0.###} " +
             $"/CapHeight {Font.CapHeight * scale:0.###} /XHeight {Font.XHeight * scale:0.###} /StemV 0 /{fontFileKey} {fontFileId} 0 R >>"));
 
-        var w = string.Join(' ', UsedCodes().Select(static c => string.Create(CultureInfo.InvariantCulture, $"{c.Code} [{c.Width}]")));
         var subtype = Font.IsCompactFont ? "/CIDFontType0" : "/CIDFontType2 /CIDToGIDMap /Identity";
         var cidFontId = doc.Reserve();
         doc.WriteObject(cidFontId, string.Create(CultureInfo.InvariantCulture,
             $"<< /Type /Font /Subtype {subtype} /BaseFont /{baseFont} " +
-            $"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptorId} 0 R /W [{w}] >>"));
+            $"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptorId} 0 R /W [{BuildWidths()}] >>"));
 
         var toUnicodeId = doc.Reserve();
         doc.WriteStream(toUnicodeId, string.Empty, Encoding.ASCII.GetBytes(BuildToUnicode()));
 
         doc.WriteObject(Id, string.Create(CultureInfo.InvariantCulture,
             $"<< /Type /Font /Subtype /Type0 /BaseFont /{baseFont} /Encoding /Identity-H /DescendantFonts [{cidFontId} 0 R] /ToUnicode {toUnicodeId} 0 R >>"));
+    }
+
+    private byte[] EncodeSubset()
+    {
+        try
+        {
+            return subset.Encode();
+        }
+        catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or OverflowException or InvalidDataException)
+        {
+            throw new InvalidDataException($"Invalid font data. name=[{Font.PostScriptName}]", ex);
+        }
+    }
+
+    private static string EscapeName(string name)
+    {
+        var result = name.Replace(' ', '_');
+        return result.AsSpan().ContainsAnyExcept(NameCharacters)
+            ? String.Concat(Encoding.UTF8.GetBytes(result).Select(static x => NameCharacters.Contains((char)x) ? $"{(char)x}" : String.Create(CultureInfo.InvariantCulture, $"#{x:X2}")))
+            : result;
+    }
+
+    private string BuildWidths()
+    {
+        if (codes.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var start = codes[0].Width < 0 ? 1 : 0;
+        var builder = new StringBuilder();
+        builder.Append(CultureInfo.InvariantCulture, $"{start} [");
+        for (var code = start; code < codes.Count; code++)
+        {
+            builder.Append(CultureInfo.InvariantCulture, $"{(code == start ? string.Empty : " ")}{codes[code].Width * 1000d / Font.UnitsPerEm:0.###}");
+        }
+
+        return builder.Append(']').ToString();
     }
 
     private string BuildToUnicode()
@@ -761,7 +809,7 @@ internal sealed class PdfEmbeddedFont(TrueTypeFont font, string name, PdfDocumen
             return String.Create(CultureInfo.InvariantCulture, $"<{code:x4}> <{((v >> 10) & 0x3FF) | 0xD800:x4}{0xDC00 | (v & 0x3FF):x4}>");
         }
 
-        var entries = UsedCodes().Select(static c => Format(c.Code, c.CodePoint)).ToList();
+        var entries = codes.Select(static (x, code) => Format(code, x.CodePoint)).Skip(1).ToList();
         var sb = new StringBuilder();
         sb.Append("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
         sb.Append("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");

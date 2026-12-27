@@ -1,24 +1,16 @@
 namespace OysterReport.Internal;
 
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 
 using OysterReport.Internal.Pdf;
 
 internal static class PdfGenerator
 {
-    private const double BoldSimulationOffset = 0.35d;
-
     private const int WarningListLimit = 20;
 
     private const string PaperSizeSettingName = "paperSize";
-
-    private const double HeaderFooterLinePadding = 0.96d;
-
-    private const double HeaderFooterBottomPadding = 0.78d;
-
-    private const double HeaderFooterSingleLineOffset = 0.96d;
 
     //--------------------------------------------------------------------------------
     // Write
@@ -52,6 +44,7 @@ internal static class PdfGenerator
             using var composer = CreateComposer(sourceSheet, sheetPlan, options);
             var missingGlyphs = new Dictionary<TrueTypeFont, SortedSet<int>>();
             var clippedTexts = options.OnRenderWarning is null ? null : new Dictionary<ReportCell, (CellText Text, TextBox Frame)>();
+            var headerFooter = sourceSheet.HeaderFooter.HasText ? new HeaderFooterRenderer(sourceSheet.HeaderFooter, fonts, options, missingGlyphs) : null;
             foreach (var pagePlan in sheetPlan.Pages)
             {
                 composer?.Compose(pagePlan.Page, pageCells, pageImages);
@@ -69,15 +62,14 @@ internal static class PdfGenerator
                 DrawCells(page, missingGlyphs, pageCells.Items, pagePlan.PointsPerDot);
 
                 DrawImages(page, writer, images, sheetPlan.SheetName, pageImages.Where(static x => x.InCell), options);
-                DrawBorders(page, sourceSheet, pageCells.Items, borderLines, borderJunctions, options);
+                DrawBorders(page, sourceSheet, pageCells.Items, borderLines, borderJunctions, CreateBorderShapes(options, pagePlan.Scale));
                 DrawImages(page, writer, images, sheetPlan.SheetName, pageImages.Where(static x => !x.InCell), options);
                 if (isScaled)
                 {
                     page.Restore();
                 }
 
-                var fields = new HeaderFooterFields(pagePlan.PageNumber, pagePlan.TotalPages, sheetPlan.SheetName, sheetPlan.FileName, now, culture);
-                DrawHeaderFooter(page, fonts, missingGlyphs, pagePlan.HeaderFooter, fields, options);
+                headerFooter?.Draw(page, pagePlan.HeaderFooter, new HeaderFooterFields(pagePlan.PageNumber, pagePlan.TotalPages, sheetPlan.SheetName, sheetPlan.FileName, now, culture));
                 writer.EndPage(page);
 
                 if (clippedTexts is not null)
@@ -110,7 +102,7 @@ internal static class PdfGenerator
     // Warnings
     //--------------------------------------------------------------------------------
 
-    private static void CollectMissingGlyphs(TrueTypeFont face, string text, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs)
+    internal static void CollectMissingGlyphs(TrueTypeFont face, ReadOnlySpan<char> text, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs)
     {
         foreach (var rune in text.EnumerateRunes())
         {
@@ -334,7 +326,7 @@ internal static class PdfGenerator
             page.ShowText(style, x, y, characters, isContinued);
             if (font.SimulateBold)
             {
-                page.ShowText(style, x + BoldSimulationOffset, y, characters, isContinued);
+                page.ShowText(style, x + PdfFont.BoldOffset, y, characters, isContinued);
             }
 
             isContinued = isSpread;
@@ -365,7 +357,7 @@ internal static class PdfGenerator
     // Border
     //--------------------------------------------------------------------------------
 
-    private static void DrawBorders(PdfPageCanvas page, ReportSheet sourceSheet, ReadOnlySpan<PdfCellRenderInfo> cells, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, Dictionary<PointKey, Junction> junctions, ReportRenderOption renderOption)
+    private static void DrawBorders(PdfPageCanvas page, ReportSheet sourceSheet, ReadOnlySpan<PdfCellRenderInfo> cells, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, Dictionary<PointKey, Junction> junctions, in InlineArray14<BorderShape> shapes)
     {
         collectedLines.Clear();
         collectedLines.EnsureCapacity(EstimateBorderSegments(cells));
@@ -386,16 +378,22 @@ internal static class PdfGenerator
             CollectBorderSide(borders.Left, renderCell.CutSides.HasFlag(PdfCellSides.Left), new ReportLine { X1 = b.X, Y1 = b.Bottom, X2 = b.X, Y2 = b.Y }, collectedLines);
         }
 
-        CollectJunctions(junctions, collectedLines, renderOption);
+        var colors = default(InlineArray14<string?>);
+        CollectJunctions(junctions, collectedLines, ref colors);
 
         // Stable by priority (same order as a stable sort of the insertion order)
         for (var priority = MinBorderPriority; priority <= MaxBorderPriority; priority++)
         {
+            if (colors[priority] is not { } color)
+            {
+                continue;
+            }
+
             foreach (var (line, border) in collectedLines.Values)
             {
                 if (GetBorderPriority(border.Style) == priority)
                 {
-                    DrawBorderLine(page, border, line, junctions, renderOption);
+                    DrawBorderLine(page, border, line, color.Length > 0, junctions, shapes);
                 }
             }
         }
@@ -424,7 +422,7 @@ internal static class PdfGenerator
         }
 
         ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(collectedLines, LineKey.Create(line), out var exists);
-        if (exists && (GetBorderPriority(entry.Border.Style) >= GetBorderPriority(border.Style)))
+        if (exists && !IsDominant(border, entry.Border))
         {
             return;
         }
@@ -432,99 +430,149 @@ internal static class PdfGenerator
         entry = (line, border);
     }
 
-    private static void CollectJunctions(Dictionary<PointKey, Junction> junctions, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, ReportRenderOption renderOption)
+    private static bool IsDominant(ReportBorder border, ReportBorder current)
+    {
+        var difference = GetBorderPriority(border.Style) - GetBorderPriority(current.Style);
+        return (difference > 0) || ((difference == 0) && (border.ColorHex != current.ColorHex) && (GetColorWeight(border.ColorHex) < GetColorWeight(current.ColorHex)));
+    }
+
+    private static int GetColorWeight(string colorHex)
+    {
+        var color = ToColor(colorHex);
+        return (((2 * color.R) + (5 * color.G) + color.B) << 16) - (color.B << 8) - color.G;
+    }
+
+    private static void CollectJunctions(Dictionary<PointKey, Junction> junctions, Dictionary<LineKey, (ReportLine Line, ReportBorder Border)> collectedLines, ref InlineArray14<string?> colors)
     {
         junctions.Clear();
         junctions.EnsureCapacity(collectedLines.Count);
         foreach (var (line, border) in collectedLines.Values)
         {
-            var arm = new BorderArm(GetBorderPriority(border.Style), ResolveBorderShape(border.Style, renderOption));
+            var (from, to) = GetEnds(line);
             if (IsHorizontal(line))
             {
-                SetArm(ref GetJunction(junctions, Math.Min(line.X1, line.X2), line.Y1).Right, arm);
-                SetArm(ref GetJunction(junctions, Math.Max(line.X1, line.X2), line.Y1).Left, arm);
+                SetArm(ref GetJunction(junctions, from, line.Y1).Right, new BorderArm(border.Style, to));
+                SetArm(ref GetJunction(junctions, to, line.Y1).Left, new BorderArm(border.Style, from));
             }
             else
             {
-                SetArm(ref GetJunction(junctions, line.X1, Math.Min(line.Y1, line.Y2)).Down, arm);
-                SetArm(ref GetJunction(junctions, line.X1, Math.Max(line.Y1, line.Y2)).Up, arm);
+                SetArm(ref GetJunction(junctions, line.X1, from).Down, new BorderArm(border.Style, to));
+                SetArm(ref GetJunction(junctions, line.X1, to).Up, new BorderArm(border.Style, from));
             }
+
+            ref var color = ref colors[GetBorderPriority(border.Style)];
+            color = (color is null) || (color == border.ColorHex) ? border.ColorHex : string.Empty;
         }
     }
+
+    private static (double From, double To) GetEnds(ReportLine line) =>
+        IsHorizontal(line)
+            ? (Math.Min(line.X1, line.X2), Math.Max(line.X1, line.X2))
+            : (Math.Min(line.Y1, line.Y2), Math.Max(line.Y1, line.Y2));
 
     private static ref Junction GetJunction(Dictionary<PointKey, Junction> junctions, double x, double y) =>
         ref CollectionsMarshal.GetValueRefOrAddDefault(junctions, PointKey.Create(x, y), out _);
 
-    private static void SetArm(ref BorderArm? arm, BorderArm candidate)
+    private static void SetArm(ref BorderArm arm, BorderArm candidate)
     {
         // Overlapping segments (merged cells) keep the one drawn on top
-        if ((arm is null) || (arm.Value.Priority < candidate.Priority))
+        if ((arm.Style == BorderLineStyle.None) || (GetBorderPriority(arm.Style) < GetBorderPriority(candidate.Style)))
         {
             arm = candidate;
         }
     }
 
-    private static void DrawBorderLine(PdfPageCanvas page, ReportBorder border, ReportLine line, Dictionary<PointKey, Junction> junctions, ReportRenderOption renderOption)
+    private static void DrawBorderLine(PdfPageCanvas page, ReportBorder border, ReportLine line, bool canJoin, Dictionary<PointKey, Junction> junctions, in InlineArray14<BorderShape> shapes)
     {
+        var (width, offset) = shapes[(int)border.Style];
+        if (canJoin && (border.Style != BorderLineStyle.Double) && !TryJoinLines(ref line, width, junctions, shapes))
+        {
+            return;
+        }
+
         var color = ToColor(border.ColorHex);
-        var (width, offset) = ResolveBorderShape(border.Style, renderOption);
-        junctions.TryGetValue(PointKey.Create(line.X1, line.Y1), out var start);
-        junctions.TryGetValue(PointKey.Create(line.X2, line.Y2), out var end);
+        ref var start = ref GetJunction(junctions, line.X1, line.Y1);
+        ref var end = ref GetJunction(junctions, line.X2, line.Y2);
         if (border.Style == BorderLineStyle.Double)
         {
-            DrawSolidBorder(page, color, width, ResolveStroke(line, start, end, -offset, width));
-            DrawSolidBorder(page, color, width, ResolveStroke(line, start, end, offset, width));
+            DrawSolidBorder(page, color, width, ResolveStroke(line, start, end, -offset, width, shapes));
+            DrawSolidBorder(page, color, width, ResolveStroke(line, start, end, offset, width, shapes));
             return;
         }
 
-        var stroke = ResolveStroke(line, start, end, 0d, width);
-        if (IsSolidBorder(border.Style))
+        var stroke = ResolveStroke(line, start, end, 0d, width, shapes);
+        var pattern = GetBorderPattern(border.Style);
+        if (pattern.IsEmpty)
         {
             DrawSolidBorder(page, color, width, stroke);
-            return;
+        }
+        else if (width > 0d)
+        {
+            DrawPatternBorder(page, color, width, stroke, pattern, border.Style == BorderLineStyle.SlantDashDot);
+        }
+    }
+
+    private static bool TryJoinLines(ref ReportLine line, double width, Dictionary<PointKey, Junction> junctions, in InlineArray14<BorderShape> shapes)
+    {
+        var isHorizontal = IsHorizontal(line);
+        var (from, to) = GetEnds(line);
+        if (TryGetNextEnd(FindJunction(line, from), from, shapes, out _, out var next) && IsSamePosition(next, to))
+        {
+            return false;
         }
 
-        Span<double> dash = stackalloc double[4];
-        var dashLength = border.Style switch
+        var start = from;
+        while (TryGetNextEnd(FindJunction(line, to), to, shapes, out var previous, out next) && IsSamePosition(previous, start))
         {
-            BorderLineStyle.Dashed => SetDash(dash, 3 * width, width),
-            BorderLineStyle.Dotted => SetDash(dash, width),
-            BorderLineStyle.DashDot => SetDash(dash, 3 * width, width, width, width),
-            _ => 0
-        };
-        page.StrokeLine(color, width, dash[..dashLength], stroke.X1, stroke.Y1, stroke.X2, stroke.Y2);
+            (start, to) = (to, next);
+        }
+
+        line = isHorizontal ? line with { X1 = from, X2 = to } : line with { Y1 = from, Y2 = to };
+        return true;
+
+        ref Junction FindJunction(in ReportLine source, double position) =>
+            ref isHorizontal ? ref GetJunction(junctions, position, source.Y1) : ref GetJunction(junctions, source.X1, position);
+
+        bool TryGetNextEnd(in Junction junction, double position, in InlineArray14<BorderShape> lineShapes, out double previousEnd, out double nextEnd)
+        {
+            var (before, after, negative, positive) = isHorizontal ? (junction.Left, junction.Right, junction.Up, junction.Down) : (junction.Up, junction.Down, junction.Left, junction.Right);
+            (previousEnd, nextEnd) = (before.End, after.End);
+            return (before.Style == after.Style) && (nextEnd > position) && (ResolveExtension(negative, positive, 0d, width / 2d, lineShapes) >= 0d);
+        }
     }
 
-    private static int SetDash(Span<double> destination, params ReadOnlySpan<double> pattern)
-    {
-        pattern.CopyTo(destination);
-        return pattern.Length;
-    }
+    private static bool IsSamePosition(double x, double y) =>
+        RoundPosition(x).Equals(RoundPosition(y));
 
-    private static ReportLine ResolveStroke(ReportLine line, in Junction start, in Junction end, double offset, double width)
+    private static double RoundPosition(double value) =>
+        Math.Round(value, 4);
+
+    private static ReportLine ResolveStroke(ReportLine line, in Junction start, in Junction end, double offset, double width, in InlineArray14<BorderShape> shapes)
     {
         var halfWidth = width / 2d;
         if (IsHorizontal(line))
         {
-            var (x1, x2) = Extend(line.X1, line.X2, ResolveExtension(start.Up, start.Down, offset, halfWidth), ResolveExtension(end.Up, end.Down, offset, halfWidth));
+            var (x1, x2) = Extend(line.X1, line.X2, ResolveExtension(start.Up, start.Down, offset, halfWidth, shapes), ResolveExtension(end.Up, end.Down, offset, halfWidth, shapes));
             return new ReportLine { X1 = x1, Y1 = line.Y1 + offset, X2 = x2, Y2 = line.Y2 + offset };
         }
 
-        var (y1, y2) = Extend(line.Y1, line.Y2, ResolveExtension(start.Left, start.Right, offset, halfWidth), ResolveExtension(end.Left, end.Right, offset, halfWidth));
+        var (y1, y2) = Extend(line.Y1, line.Y2, ResolveExtension(start.Left, start.Right, offset, halfWidth, shapes), ResolveExtension(end.Left, end.Right, offset, halfWidth, shapes));
         return new ReportLine { X1 = line.X1 + offset, Y1 = y1, X2 = line.X2 + offset, Y2 = y2 };
     }
 
-    private static double ResolveExtension(BorderArm? negative, BorderArm? positive, double offset, double halfWidth)
+    private static double ResolveExtension(BorderArm negative, BorderArm positive, double offset, double halfWidth, in InlineArray14<BorderShape> shapes)
     {
+        var negativeShape = shapes[(int)negative.Style];
+        var positiveShape = shapes[(int)positive.Style];
         var extension = Double.NegativeInfinity;
         if ((offset - halfWidth) <= 0)
         {
-            extension = negative?.Shape.InnerReach ?? positive?.Shape.HalfExtent ?? 0d;
+            extension = negative.Style == BorderLineStyle.None ? positiveShape.HalfExtent : negativeShape.InnerReach;
         }
 
         if ((offset + halfWidth) >= 0)
         {
-            extension = Math.Max(extension, positive?.Shape.InnerReach ?? negative?.Shape.HalfExtent ?? 0d);
+            extension = Math.Max(extension, positive.Style == BorderLineStyle.None ? negativeShape.HalfExtent : positiveShape.InnerReach);
         }
 
         return extension;
@@ -550,6 +598,47 @@ internal static class PdfGenerator
         }
 
         page.FillRect(color, line.X1 - (width / 2d), Math.Min(line.Y1, line.Y2), width, Math.Abs(line.Y2 - line.Y1));
+    }
+
+    private static void DrawPatternBorder(PdfPageCanvas page, PdfColor color, double width, ReportLine line, ReadOnlySpan<double> pattern, bool isSlanted)
+    {
+        var isHorizontal = IsHorizontal(line);
+        var (from, to) = GetEnds(line);
+        if (isSlanted)
+        {
+            page.Save();
+            if (isHorizontal)
+            {
+                page.ClipRect(from, line.Y1 - (width / 2d), to - from, width);
+            }
+            else
+            {
+                page.ClipRect(line.X1 - (width / 2d), from, width, to - from);
+            }
+
+            page.Slant(isHorizontal, line.X1, line.Y1);
+        }
+
+        var period = 0d;
+        foreach (var length in pattern)
+        {
+            period += length * width;
+        }
+
+        var phase = ((from % period) + period) % period;
+        if (isHorizontal)
+        {
+            page.StrokeLine(color, width, pattern, phase, from, line.Y1, to, line.Y1);
+        }
+        else
+        {
+            page.StrokeLine(color, width, pattern, phase, line.X1, from, line.X1, to);
+        }
+
+        if (isSlanted)
+        {
+            page.Restore();
+        }
     }
 
     //--------------------------------------------------------------------------------
@@ -633,153 +722,6 @@ internal static class PdfGenerator
     }
 
     //--------------------------------------------------------------------------------
-    // Header / Footer
-    //--------------------------------------------------------------------------------
-
-    private static void DrawHeaderFooter(PdfPageCanvas page, PdfFontManager fonts, Dictionary<TrueTypeFont, SortedSet<int>> missingGlyphs, PdfHeaderFooterRenderInfo headerFooter, HeaderFooterFields fields, ReportRenderOption renderOption)
-    {
-        var headerSections = ResolveHeaderFooterSections(headerFooter.HeaderText, fields);
-        var footerSections = ResolveHeaderFooterSections(headerFooter.FooterText, fields);
-
-        // Resolved even when there is nothing to draw, so a missing fallback font is reported as before
-        var font = CreateFallbackFont(fonts, renderOption.HeaderFooterFontSize * headerFooter.Scale, renderOption.HeaderFooterFallbackFonts);
-        if (headerSections.IsEmpty && footerSections.IsEmpty)
-        {
-            return;
-        }
-
-        foreach (var sections in new[] { headerSections, footerSections })
-        {
-            CollectMissingGlyphs(font.Face, sections.Left + sections.Center + sections.Right, missingGlyphs);
-        }
-
-        DrawHeaderFooterSections(page, headerSections, headerFooter, false, font);
-        DrawHeaderFooterSections(page, footerSections, headerFooter, true, font);
-    }
-
-    private static void DrawHeaderFooterSections(PdfPageCanvas page, HeaderFooterSections sections, PdfHeaderFooterRenderInfo headerFooter, bool isFooter, PdfFont font)
-    {
-        DrawHeaderFooterText(page, sections.Left, headerFooter, isFooter, font, TextHorizontal.Near);
-        DrawHeaderFooterText(page, sections.Center, headerFooter, isFooter, font, TextHorizontal.Center);
-        DrawHeaderFooterText(page, sections.Right, headerFooter, isFooter, font, TextHorizontal.Far);
-    }
-
-    private static void DrawHeaderFooterText(PdfPageCanvas page, string text, PdfHeaderFooterRenderInfo headerFooter, bool isFooter, PdfFont font, TextHorizontal horizontal)
-    {
-        if (String.IsNullOrWhiteSpace(text))
-        {
-            return;
-        }
-
-        var lines = text.Split('\n');
-        var lineHeight = font.LineSpace + (HeaderFooterLinePadding * headerFooter.Scale);
-        var edgeOffset = lines.Length == 1 ? HeaderFooterSingleLineOffset : 0d;
-        var top = isFooter
-            ? headerFooter.FooterBottom - edgeOffset - (HeaderFooterBottomPadding * headerFooter.Scale) - font.CellDescent - font.CellAscent - (lineHeight * (lines.Length - 1))
-            : headerFooter.HeaderTop + edgeOffset;
-        foreach (var line in lines)
-        {
-            PdfTextLayout.DrawString(page, line, font, PdfColor.Black, headerFooter.Left, top, headerFooter.Width, lineHeight, horizontal, TextVertical.Near);
-            top += lineHeight;
-        }
-    }
-
-    private static PdfFont CreateFallbackFont(PdfFontManager fonts, double size, IEnumerable<string> fontNames)
-    {
-        foreach (var fontName in fontNames)
-        {
-            if (fonts.TryResolveByName(fontName, size) is { } font)
-            {
-                return font;
-            }
-        }
-
-        throw new InvalidOperationException("No appropriate fallback font found for header or image drawing.");
-    }
-
-    private static HeaderFooterSections ResolveHeaderFooterSections(string? text, HeaderFooterFields fields)
-    {
-        if (String.IsNullOrWhiteSpace(text))
-        {
-            return HeaderFooterSections.Empty;
-        }
-
-        var left = new StringBuilder();
-        var center = new StringBuilder();
-        var right = new StringBuilder();
-        var current = center;
-        Span<char> scratch = stackalloc char[64];
-
-        for (var index = 0; index < text.Length; index++)
-        {
-            var character = text[index];
-            if ((character != '&') || (index == text.Length - 1))
-            {
-                current.Append(character);
-                continue;
-            }
-
-            index++;
-            switch (Char.ToUpperInvariant(text[index]))
-            {
-                case 'L': current = left; break;
-                case 'C': current = center; break;
-                case 'R': current = right; break;
-                case 'P':
-                    if (fields.PageNumber.TryFormat(scratch, out var pn, default, CultureInfo.InvariantCulture))
-                    {
-                        current.Append(scratch[..pn]);
-                    }
-                    break;
-                case 'N':
-                    if (fields.TotalPages.TryFormat(scratch, out var tp, default, CultureInfo.InvariantCulture))
-                    {
-                        current.Append(scratch[..tp]);
-                    }
-                    break;
-                case 'D':
-                    if (fields.Now.TryFormat(scratch, out var date, "d", fields.Culture))
-                    {
-                        current.Append(scratch[..date]);
-                    }
-                    break;
-                case 'T':
-                    if (fields.Now.TryFormat(scratch, out var time, "t", fields.Culture))
-                    {
-                        current.Append(scratch[..time]);
-                    }
-                    break;
-                case 'A': current.Append(fields.SheetName); break;
-                case 'F': current.Append(fields.FileName); break;
-                case '&':
-                    current.Append('&');
-                    break;
-                case '"':
-                    // Font name and style (&"name,style") are not applied: skip to the closing quote
-#if NET11_0_OR_GREATER
-                    var closingQuote = text.IndexOf('"', index + 1, StringComparison.Ordinal);
-#else
-                    var closingQuote = text.IndexOf('"', index + 1);
-#endif
-                    index = closingQuote < 0 ? text.Length - 1 : closingQuote;
-                    break;
-                case 'K':
-                    // Font color (&KRRGGBB, or &KTTSNNN for a theme color) is not applied
-                    index = Math.Min(index + 6, text.Length - 1);
-                    break;
-                case >= '0' and <= '9':
-                    while ((index + 1 < text.Length) && Char.IsAsciiDigit(text[index + 1]))
-                    {
-                        index++;
-                    }
-                    break;
-            }
-        }
-
-        return new HeaderFooterSections(left.ToString(), center.ToString(), right.ToString());
-    }
-
-    //--------------------------------------------------------------------------------
     // Color / Style helpers
     //--------------------------------------------------------------------------------
 
@@ -814,26 +756,47 @@ internal static class PdfGenerator
         return (trimmed[0] == '#' ? trimmed[1..] : trimmed).StartsWith("00", StringComparison.Ordinal);
     }
 
-    private static double ResolveBorderWidth(BorderLineStyle style, ReportRenderOption renderOption) =>
+    private static InlineArray14<BorderShape> CreateBorderShapes(ReportRenderOption renderOption, double scale)
+    {
+        var shapes = default(InlineArray14<BorderShape>);
+        for (var i = 0; i < BorderStyleCount; i++)
+        {
+            shapes[i] = ResolveBorderShape((BorderLineStyle)i, renderOption, scale);
+        }
+
+        return shapes;
+    }
+
+    private static double ResolveBorderWidth(BorderLineStyle style, ReportRenderOption renderOption, double scale) =>
         style switch
         {
+            BorderLineStyle.None => 0d,
+            BorderLineStyle.Hair => renderOption.HairBorderWidth / scale,
             BorderLineStyle.Thick => renderOption.ThickBorderWidth,
-            BorderLineStyle.Medium => renderOption.MediumBorderWidth,
-            BorderLineStyle.Double => renderOption.NormalBorderWidth,
-            BorderLineStyle.Hair => renderOption.HairBorderWidth,
+            BorderLineStyle.Medium or BorderLineStyle.MediumDashed or BorderLineStyle.MediumDashDot or BorderLineStyle.MediumDashDotDot or BorderLineStyle.SlantDashDot => renderOption.MediumBorderWidth,
             _ => renderOption.NormalBorderWidth
         };
 
-    private static BorderShape ResolveBorderShape(BorderLineStyle style, ReportRenderOption renderOption)
+    private static BorderShape ResolveBorderShape(BorderLineStyle style, ReportRenderOption renderOption, double scale)
     {
-        var width = ResolveBorderWidth(style, renderOption);
+        var width = ResolveBorderWidth(style, renderOption, scale);
         return style == BorderLineStyle.Double
             ? new BorderShape(width, Math.Max(RenderConstants.MinimumDoubleBorderGap, width * RenderConstants.DoubleBorderGapWidthMultiplier) / 2d)
             : new BorderShape(width, 0d);
     }
 
-    private static bool IsSolidBorder(BorderLineStyle style) =>
-        style is BorderLineStyle.Hair or BorderLineStyle.Thin or BorderLineStyle.Medium or BorderLineStyle.Thick;
+    private static ReadOnlySpan<double> GetBorderPattern(BorderLineStyle style) =>
+        style switch
+        {
+            BorderLineStyle.Dotted => [0.5d, 0.5d],
+            BorderLineStyle.Dashed => [3d, 1d],
+            BorderLineStyle.DashDot => [9d, 3d, 3d, 3d],
+            BorderLineStyle.DashDotDot => [9d, 3d, 3d, 3d, 3d, 3d],
+            BorderLineStyle.MediumDashed => [4.5d, 1.5d],
+            BorderLineStyle.MediumDashDot or BorderLineStyle.SlantDashDot => [4.5d, 1.5d, 1.5d, 1.5d],
+            BorderLineStyle.MediumDashDotDot => [4.5d, 1.5d, 1.5d, 1.5d, 1.5d, 1.5d],
+            _ => []
+        };
 
     //--------------------------------------------------------------------------------
     // Merged borders
@@ -899,20 +862,27 @@ internal static class PdfGenerator
         return bestBorder ?? new ReportBorder();
     }
 
-    private const int MinBorderPriority = 0;
+    private const int BorderStyleCount = 14;
 
-    private const int MaxBorderPriority = 6;
+    private const int MinBorderPriority = 1;
+
+    private const int MaxBorderPriority = 13;
 
     private static int GetBorderPriority(BorderLineStyle style) =>
         style switch
         {
-            BorderLineStyle.Double => 6,
-            BorderLineStyle.Thick => 5,
-            BorderLineStyle.Medium => 4,
-            BorderLineStyle.Thin => 3,
-            BorderLineStyle.DashDot => 2,
-            BorderLineStyle.Dashed => 2,
-            BorderLineStyle.Dotted => 2,
+            BorderLineStyle.Double => 13,
+            BorderLineStyle.Thick => 12,
+            BorderLineStyle.Medium => 11,
+            BorderLineStyle.MediumDashed => 10,
+            BorderLineStyle.MediumDashDot => 9,
+            BorderLineStyle.SlantDashDot => 8,
+            BorderLineStyle.MediumDashDotDot => 7,
+            BorderLineStyle.Thin => 6,
+            BorderLineStyle.Dashed => 5,
+            BorderLineStyle.Dotted => 4,
+            BorderLineStyle.DashDot => 3,
+            BorderLineStyle.DashDotDot => 2,
             BorderLineStyle.Hair => 1,
             _ => 0
         };
@@ -921,16 +891,16 @@ internal static class PdfGenerator
     {
         public static LineKey Create(ReportLine line) =>
             new(
-                BitConverter.DoubleToInt64Bits(Math.Round(Math.Min(line.X1, line.X2), 4)),
-                BitConverter.DoubleToInt64Bits(Math.Round(Math.Min(line.Y1, line.Y2), 4)),
-                BitConverter.DoubleToInt64Bits(Math.Round(Math.Max(line.X1, line.X2), 4)),
-                BitConverter.DoubleToInt64Bits(Math.Round(Math.Max(line.Y1, line.Y2), 4)));
+                BitConverter.DoubleToInt64Bits(RoundPosition(Math.Min(line.X1, line.X2))),
+                BitConverter.DoubleToInt64Bits(RoundPosition(Math.Min(line.Y1, line.Y2))),
+                BitConverter.DoubleToInt64Bits(RoundPosition(Math.Max(line.X1, line.X2))),
+                BitConverter.DoubleToInt64Bits(RoundPosition(Math.Max(line.Y1, line.Y2))));
     }
 
     private readonly record struct PointKey(long X, long Y)
     {
         public static PointKey Create(double x, double y) =>
-            new(BitConverter.DoubleToInt64Bits(Math.Round(x, 4)), BitConverter.DoubleToInt64Bits(Math.Round(y, 4)));
+            new(BitConverter.DoubleToInt64Bits(RoundPosition(x)), BitConverter.DoubleToInt64Bits(RoundPosition(y)));
     }
 
     private readonly record struct BorderShape(double Width, double Offset)
@@ -942,22 +912,13 @@ internal static class PdfGenerator
         public double InnerReach => (Width / 2d) - Offset;
     }
 
-    private readonly record struct BorderArm(int Priority, BorderShape Shape);
+    private readonly record struct BorderArm(BorderLineStyle Style, double End);
 
     private struct Junction
     {
-        public BorderArm? Left;
-        public BorderArm? Up;
-        public BorderArm? Right;
-        public BorderArm? Down;
+        public BorderArm Left;
+        public BorderArm Up;
+        public BorderArm Right;
+        public BorderArm Down;
     }
-
-    private sealed record HeaderFooterSections(string Left, string Center, string Right)
-    {
-        public static HeaderFooterSections Empty { get; } = new(string.Empty, string.Empty, string.Empty);
-
-        public bool IsEmpty => String.IsNullOrWhiteSpace(Left) && String.IsNullOrWhiteSpace(Center) && String.IsNullOrWhiteSpace(Right);
-    }
-
-    private readonly record struct HeaderFooterFields(int PageNumber, int TotalPages, string SheetName, string FileName, DateTimeOffset Now, CultureInfo Culture);
 }

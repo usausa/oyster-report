@@ -26,6 +26,7 @@ internal static class VerticalGlyphReader
 
     private static void ReadFeatures(ReadOnlySpan<byte> features, ReadOnlySpan<byte> lookups, Dictionary<int, int> glyphs)
     {
+        var offsets = new HashSet<int>();
         for (var i = 0; i < TrueTypeFont.U16(features, 0); i++)
         {
             var record = features.Slice(2 + (i * 6), 6);
@@ -37,7 +38,11 @@ internal static class VerticalGlyphReader
             var feature = features[TrueTypeFont.U16(record, 4)..];
             for (var j = 0; j < TrueTypeFont.U16(feature, 2); j++)
             {
-                ReadLookup(lookups[TrueTypeFont.U16(lookups, 2 + (TrueTypeFont.U16(feature, 4 + (j * 2)) * 2))..], glyphs);
+                int offset = TrueTypeFont.U16(lookups, 2 + (TrueTypeFont.U16(feature, 4 + (j * 2)) * 2));
+                if (offsets.Add(offset))
+                {
+                    ReadLookup(lookups[offset..], glyphs);
+                }
             }
         }
     }
@@ -68,7 +73,7 @@ internal static class VerticalGlyphReader
         var isList = TrueTypeFont.U16(coverage, 0) == 1;
         int count = TrueTypeFont.U16(coverage, 2);
         var index = 0;
-        for (var i = 0; i < count; i++)
+        for (var i = 0; (i < count) && (index <= UInt16.MaxValue); i++)
         {
             var record = coverage[(4 + (i * (isList ? 2 : 6)))..];
             int first = TrueTypeFont.U16(record, 0);

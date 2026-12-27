@@ -213,7 +213,7 @@ public sealed class FontMetricsHelperTests
     public void MeasureShouldPreferDeviceMetricsOfFontFile()
     {
         // Arrange
-        var font = AddTables(File.ReadAllBytes(TestHelper.IpaExGothicFontPath), ("VDMX", CreateDeviceHeights((15, 12, -5), (92, 70, -20))), ("hdmx", CreateDeviceWidths(12239, (15, 6), (92, 50))));
+        var font = TestHelper.AddFontTables(File.ReadAllBytes(TestHelper.IpaExGothicFontPath), ("VDMX", CreateDeviceHeights((15, 12, -5), (92, 70, -20))), ("hdmx", CreateDeviceWidths(12239, (15, 6), (92, 50))));
 
         // Act
         var result = MeasureFontFile(font, 11d);
@@ -226,7 +226,7 @@ public sealed class FontMetricsHelperTests
     public void MeasureShouldIgnoreBrokenDeviceMetrics()
     {
         // Arrange
-        var font = AddTables(File.ReadAllBytes(TestHelper.IpaExGothicFontPath), ("VDMX", [0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 200]));
+        var font = TestHelper.AddFontTables(File.ReadAllBytes(TestHelper.IpaExGothicFontPath), ("VDMX", [0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 200]));
 
         // Act
         var result = MeasureFontFile(font, 11d);
@@ -247,38 +247,6 @@ public sealed class FontMetricsHelperTests
         {
             directory.Delete(true);
         }
-    }
-
-    private static byte[] AddTables(byte[] font, params (string Tag, byte[] Data)[] tables)
-    {
-        int count = BinaryPrimitives.ReadUInt16BigEndian(font.AsSpan(4));
-        var directorySize = 12 + (count * 16);
-        var shift = tables.Length * 16;
-        var result = new List<byte>([.. font.AsSpan(0, directorySize), .. new byte[shift], .. font.AsSpan(directorySize)]);
-        var offsets = tables.Select(x =>
-        {
-            var offset = result.Count;
-            result.AddRange(x.Data);
-            return offset;
-        }).ToList();
-
-        var bytes = result.ToArray();
-        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(4), (ushort)(count + tables.Length));
-        for (var i = 0; i < count; i++)
-        {
-            var offset = bytes.AsSpan(12 + (i * 16) + 8);
-            BinaryPrimitives.WriteUInt32BigEndian(offset, BinaryPrimitives.ReadUInt32BigEndian(offset) + (uint)shift);
-        }
-
-        for (var i = 0; i < tables.Length; i++)
-        {
-            var record = bytes.AsSpan(directorySize + (i * 16));
-            Encoding.ASCII.GetBytes(tables[i].Tag, record);
-            BinaryPrimitives.WriteUInt32BigEndian(record[8..], (uint)offsets[i]);
-            BinaryPrimitives.WriteUInt32BigEndian(record[12..], (uint)tables[i].Data.Length);
-        }
-
-        return bytes;
     }
 
     private static byte[] CreateDeviceHeights(params (int Size, int Max, int Min)[] heights)

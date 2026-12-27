@@ -105,7 +105,7 @@ internal sealed class TrueTypeSubset(TrueTypeFont font) : IFontSubset
             ["glyf"] = glyf,
             ["hmtx"] = hmtx
         };
-        foreach (var tag in new[] { "cvt ", "prep", "fpgm" })
+        foreach (var tag in font.HasInstructions ? new[] { "cvt ", "prep", "fpgm" } : [])
         {
             var t = font.GetTable(tag);
             if (!t.IsEmpty)

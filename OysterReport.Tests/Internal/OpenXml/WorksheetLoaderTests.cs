@@ -70,6 +70,82 @@ public sealed class WorksheetLoaderTests
     }
 
     //--------------------------------------------------------------------------------
+    // Row and column formats
+    //--------------------------------------------------------------------------------
+
+    [Fact]
+    public void LoadShouldApplyRowFormatBeforeColumnFormatToMissingCells()
+    {
+        // Arrange: the format of row 5 is not its own, and rows 6 and 10 have the plain format
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "Text",
+            static document =>
+            {
+                var red = TestWorkbookFactory.AddFillFormat(document, "FFFF0000");
+                var green = TestWorkbookFactory.AddFillFormat(document, "FF00FF00");
+                var blue = TestWorkbookFactory.AddFillFormat(document, "FF0000FF");
+                TestWorkbookFactory.SetSheetFormat(document, null, new Column { Min = 2, Max = 2, Width = 9d, CustomWidth = true, Style = red });
+                var sheetData = TestWorkbookFactory.GetWorksheet(document).GetFirstChild<SheetData>()!;
+                sheetData.RemoveAllChildren();
+                sheetData.Append(
+                    new Row(CreateCell("A1", 0u)) { RowIndex = 1u },
+                    new Row(CreateCell("B2", null)) { RowIndex = 2u },
+                    new Row { RowIndex = 3u, StyleIndex = blue, CustomFormat = true },
+                    new Row(CreateCell("C4", green)) { RowIndex = 4u, StyleIndex = blue, CustomFormat = true },
+                    new Row { RowIndex = 5u, StyleIndex = blue },
+                    new Row { RowIndex = 6u, StyleIndex = 0u, CustomFormat = true },
+                    new Row(new Cell { CellReference = "B7" }) { RowIndex = 7u, StyleIndex = blue, CustomFormat = true },
+                    new Row(CreateCell("E8", 0u)) { RowIndex = 8u },
+                    new Row { RowIndex = 9u, StyleIndex = blue, CustomFormat = true },
+                    new Row(CreateCell("A10", 0u)) { RowIndex = 10u, StyleIndex = 0u, CustomFormat = true });
+            });
+
+        // Act
+        using var template = new TemplateWorkbook(stream);
+
+        // Assert
+        var sheet = template.ReportWorkbook.Sheets[0];
+        Assert.Equal(
+            [".R...", ".....", "BBBBB", "BBGBB", ".R...", ".....", "B.BBB", ".R...", "BBBBB", "....."],
+            Enumerable.Range(1, 10).Select(row => String.Concat(Enumerable.Range(1, 5).Select(column => GetFillMark(sheet.FindCell(row, column))))));
+    }
+
+    [Theory]
+    [InlineData(3, 2, 'B')]
+    [InlineData(4, 2, 'R')]
+    [InlineData(4, 3, '.')]
+    public void SetCellValueShouldUseFormatOfRowOrColumn(int row, int column, char expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(
+            static workbook =>
+            {
+                var sheet = workbook.AddWorksheet("Report");
+                sheet.Cell("A1").Value = "Text";
+                sheet.Row(3).Style.Fill.BackgroundColor = XLColor.Blue;
+            },
+            static document => TestWorkbookFactory.SetSheetFormat(document, null, new Column { Min = 2, Max = 2, Width = 9d, CustomWidth = true, Style = TestWorkbookFactory.AddFillFormat(document, "FFFF0000") }));
+        using var template = new TemplateWorkbook(stream);
+
+        // Act
+        Assert.Single(template.Sheets).SetCellValue(row, column, "Value");
+
+        // Assert
+        Assert.Equal(expected, GetFillMark(template.ReportWorkbook.Sheets[0].FindCell(row, column)));
+    }
+
+    private static Cell CreateCell(string address, uint? styleIndex) =>
+        new(new CellValue(1)) { CellReference = address, StyleIndex = styleIndex is null ? null : new UInt32Value(styleIndex.Value) };
+
+    private static char GetFillMark(ReportCell? cell) => cell?.Style.Fill.BackgroundColorHex switch
+    {
+        "#FFFF0000" => 'R',
+        "#FF00FF00" => 'G',
+        "#FF0000FF" => 'B',
+        _ => '.'
+    };
+
+    //--------------------------------------------------------------------------------
     // Column widths and row heights (in dots of the Excel printout)
     //--------------------------------------------------------------------------------
 

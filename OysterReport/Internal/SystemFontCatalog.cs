@@ -8,7 +8,16 @@ using OysterReport.Internal.Pdf;
 
 internal sealed class SystemFontCatalog
 {
-    private static readonly string[] MetricTables = ["head", "maxp", "hhea", "hmtx", "post", "OS/2", "cmap", "VDMX", "hdmx"];
+    private const int NormalWidth = 5;
+    private const int MinBoldWeight = 600;
+
+    private const int FamilyNameId = 1;
+    private const int TypographicFamilyNameId = 16;
+    private const int StyleRecordLength = 64;
+
+    private static readonly EnumerationOptions FileEnumeration = new() { RecurseSubdirectories = true, AttributesToSkip = 0 };
+
+    private static readonly string[] MetricTables = ["head", "maxp", "hhea", "hmtx", "post", "OS/2", "cmap", "VDMX", "hdmx", "fvar", "avar", "HVAR"];
 
     private static readonly Lazy<SystemFontCatalog> DefaultInstance = new(static () => new SystemFontCatalog(GetDefaultDirectories()));
 
@@ -16,7 +25,7 @@ internal sealed class SystemFontCatalog
 
     private static readonly ConcurrentDictionary<string, byte[]> FileCache = [with(StringComparer.Ordinal)];
 
-    private readonly Dictionary<string, List<FontFaceEntry>> facesByFamily = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<string, List<(FontFaceEntry Face, bool IsNamed)>> facesByFamily = [with(StringComparer.OrdinalIgnoreCase)];
 
     public static SystemFontCatalog Default => DefaultInstance.Value;
 
@@ -26,7 +35,7 @@ internal sealed class SystemFontCatalog
     {
         foreach (var directory in directories.Where(Directory.Exists))
         {
-            foreach (var path in Directory.EnumerateFiles(directory, "*.*", SearchOption.AllDirectories))
+            foreach (var path in Directory.EnumerateFiles(directory, "*", FileEnumeration))
             {
                 var ext = Path.GetExtension(path);
                 if (!ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase) &&
@@ -79,7 +88,7 @@ internal sealed class SystemFontCatalog
             stream.ReadExactly(data, offset, size);
         }
 
-        return TrueTypeFont.LoadMetrics(data, tables);
+        return TrueTypeFont.LoadMetrics(data, tables).SelectWeight(face.Bold);
     }
 
     public static IEnumerable<string> GetDefaultDirectories()
@@ -116,13 +125,14 @@ internal sealed class SystemFontCatalog
         }
 
         // Exact style first, then the closest face with simulation
-        var best = faces
-            .OrderByDescending(f => (f.Bold == bold ? 2 : 0) + (f.Italic == italic ? 1 : 0))
-            .ThenBy(static f => f.Bold || f.Italic ? 1 : 0)
-            .First();
-        face = best;
-        simulateBold = bold && !best.Bold;
-        simulateItalic = italic && !best.Italic;
+        var weight = bold ? FontVariation.BoldWeight : FontVariation.RegularWeight;
+        face = faces.MinBy(x => (
+            x.IsNamed ? 0 : 1,
+            (x.Face.Bold == bold ? 0 : 2) + (x.Face.Italic == italic ? 0 : 1),
+            Math.Abs(x.Face.Weight - weight),
+            Math.Abs(x.Face.Width - NormalWidth))).Face;
+        simulateBold = bold && !face.Bold;
+        simulateItalic = italic && !face.Italic;
         return true;
     }
 
@@ -139,28 +149,59 @@ internal sealed class SystemFontCatalog
             }
 
             var macStyle = BinaryPrimitives.ReadUInt16BigEndian(Read(stream, headTable.Offset + 44, 2));
-            ushort fsSelection = 0;
+            var bold = (macStyle & 1) != 0;
+            var italic = (macStyle & 2) != 0;
+            var weight = bold ? FontVariation.BoldWeight : FontVariation.RegularWeight;
+            var width = NormalWidth;
             if (tables.TryGetValue("OS/2", out var os2))
             {
-                fsSelection = BinaryPrimitives.ReadUInt16BigEndian(Read(stream, os2.Offset + 62, 2));
+                var style = Read(stream, os2.Offset, StyleRecordLength);
+                weight = BinaryPrimitives.ReadUInt16BigEndian(style.AsSpan(4));
+                width = BinaryPrimitives.ReadUInt16BigEndian(style.AsSpan(6));
+                var fsSelection = BinaryPrimitives.ReadUInt16BigEndian(style.AsSpan(62));
+                bold |= (fsSelection & 0x20) != 0;
+                italic |= (fsSelection & 0x01) != 0;
             }
 
-            var bold = (macStyle & 1) != 0 || (fsSelection & 0x20) != 0;
-            var italic = (macStyle & 2) != 0 || (fsSelection & 0x01) != 0;
-            var families = ReadFamilyNames(Read(stream, nameTable.Offset, nameTable.Length));
-            var entry = new FontFaceEntry(path, faceIndex, families.FirstOrDefault() ?? Path.GetFileNameWithoutExtension(path), bold, italic, isCompactFont);
-            foreach (var family in families)
+            var name = Read(stream, nameTable.Offset, nameTable.Length);
+            var families = ReadNames(name, FamilyNameId);
+            var typographicFamilies = ReadNames(name, TypographicFamilyNameId).Except(families, StringComparer.OrdinalIgnoreCase).ToList();
+            var entry = new FontFaceEntry(path, faceIndex, families.FirstOrDefault() ?? Path.GetFileNameWithoutExtension(path), bold, italic, weight, width, isCompactFont);
+            if (tables.TryGetValue("fvar", out var axes) && tables.ContainsKey("gvar") && tables.ContainsKey("HVAR") &&
+                FontVariation.TryReadWeights(Read(stream, axes.Offset, axes.Length), out var regularWeight, out var boldWeight))
             {
-                if (!facesByFamily.TryGetValue(family, out var list))
+                AddFace(families, typographicFamilies, entry with { Bold = false, Weight = regularWeight });
+                if (boldWeight >= MinBoldWeight)
                 {
-                    list = [];
-                    facesByFamily[family] = list;
+                    AddFace(families, typographicFamilies, entry with { Bold = true, Weight = boldWeight });
                 }
-
-                list.Add(entry);
+            }
+            else
+            {
+                AddFace(families, typographicFamilies, entry);
             }
 
             FaceCount++;
+        }
+    }
+
+    private void AddFace(List<string> families, List<string> typographicFamilies, FontFaceEntry face)
+    {
+        AddFace(families, face, true);
+        AddFace(typographicFamilies, face, false);
+    }
+
+    private void AddFace(List<string> families, FontFaceEntry face, bool isNamed)
+    {
+        foreach (var family in families)
+        {
+            if (!facesByFamily.TryGetValue(family, out var list))
+            {
+                list = [];
+                facesByFamily[family] = list;
+            }
+
+            list.Add((face, isNamed));
         }
     }
 
@@ -194,13 +235,17 @@ internal sealed class SystemFontCatalog
         for (var i = 0; i < numTables; i++)
         {
             var r = records.AsSpan(i * 16);
-            tables[Encoding.ASCII.GetString(r[..4])] = (BinaryPrimitives.ReadUInt32BigEndian(r[8..]), (int)BinaryPrimitives.ReadUInt32BigEndian(r[12..]));
+            long offset = BinaryPrimitives.ReadUInt32BigEndian(r[8..]), length = BinaryPrimitives.ReadUInt32BigEndian(r[12..]);
+            if (offset + length <= stream.Length)
+            {
+                tables[Encoding.ASCII.GetString(r[..4])] = (offset, (int)length);
+            }
         }
 
         return tables;
     }
 
-    private static List<string> ReadFamilyNames(byte[] name)
+    private static List<string> ReadNames(byte[] name, int id)
     {
         var result = new List<string>();
         int count = BinaryPrimitives.ReadUInt16BigEndian(name.AsSpan(2));
@@ -212,7 +257,7 @@ internal sealed class SystemFontCatalog
             int nameId = BinaryPrimitives.ReadUInt16BigEndian(rec[6..]);
             int length = BinaryPrimitives.ReadUInt16BigEndian(rec[8..]);
             int offset = BinaryPrimitives.ReadUInt16BigEndian(rec[10..]);
-            if ((nameId != 1 && nameId != 16) || (stringOffset + offset + length > name.Length))
+            if ((nameId != id) || (stringOffset + offset + length > name.Length))
             {
                 continue;
             }
@@ -230,6 +275,11 @@ internal sealed class SystemFontCatalog
 
     private static byte[] Read(FileStream stream, long offset, int length)
     {
+        if ((length < 0) || (offset + length > stream.Length))
+        {
+            throw new InvalidDataException($"Corrupted font data. path=[{stream.Name}]");
+        }
+
         var buffer = new byte[length];
         stream.Position = offset;
         stream.ReadExactly(buffer);
@@ -237,4 +287,4 @@ internal sealed class SystemFontCatalog
     }
 }
 
-internal sealed record FontFaceEntry(string Path, int FaceIndex, string Family, bool Bold, bool Italic, bool IsCompactFont);
+internal sealed record FontFaceEntry(string Path, int FaceIndex, string Family, bool Bold, bool Italic, int Weight, int Width, bool IsCompactFont);

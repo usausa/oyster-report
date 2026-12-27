@@ -127,6 +127,32 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
+    [InlineData(XLAlignmentHorizontalValues.Left, 0, 0, "あいうえおかきくけこさ@14,254 80")]
+    [InlineData(XLAlignmentHorizontalValues.Left, 0, 1, "あいうえおかきくけこさ@151,254 68")]
+    [InlineData(XLAlignmentHorizontalValues.Right, 0, 1, "あいうえおかきくけこさ@21,254 68")]
+    [InlineData(XLAlignmentHorizontalValues.Left, 90, 0, "あいうえおかきくけこさ↑@87,272 21")]
+    [InlineData(XLAlignmentHorizontalValues.Left, 90, 1, "あいうえおかきくけこさ↑@223,273 9")]
+    [InlineData(XLAlignmentHorizontalValues.Right, -90, 1, "あいうえおかきくけこさ↓@689,174 9")]
+    public void TextShrinkShouldReserveIndent(XLAlignmentHorizontalValues horizontal, int rotation, int indent, string expected)
+    {
+        // Arrange
+        using var stream = CreateTextWorkbook(cell =>
+        {
+            cell.Value = "あいうえおかきくけこさ";
+            cell.Style.Alignment.Horizontal = horizontal;
+            cell.Style.Alignment.TextRotation = rotation;
+            cell.Style.Alignment.Indent = indent;
+            cell.Style.Alignment.ShrinkToFit = true;
+        });
+
+        // Act
+        var pdfBytes = GenerateTextPdf($"{nameof(TextShrinkShouldReserveIndent)}_{horizontal}_{rotation}_{indent}", stream);
+
+        // Assert
+        Assert.Equal(expected, $"{TestHelper.GetTextPositions(pdfBytes)} {TestHelper.GetLetters(pdfBytes, 1)[0].PointSize / 0.12d:0}");
+    }
+
+    [Theory]
     [InlineData(1234567.125d, "General", false, "1234567.125@27,254")]
     [InlineData(1234567.125d, "#,##0.00", false, "1,234,567.13@21,254")]
     [InlineData(1234567.125d, "#,##0.00", true, "1,23@64,50 4,56@64,152 7.13@64,254")]
@@ -160,6 +186,8 @@ public sealed partial class FeatureTests
     [InlineData(1234567.125d, "General", XLAlignmentHorizontalValues.General, 255, "5@138,151 6@138,253 7@36,151 .@53,253")]
     [InlineData(1234d, "_ * #,##0_ ", XLAlignmentHorizontalValues.General, 0, "1,23@16,152 4@16,254")]
     [InlineData(1234d, "_ * #,##0_ ", XLAlignmentHorizontalValues.Right, 0, "1,23@18,152 4@158,254")]
+    [InlineData(1234d, "*-General", XLAlignmentHorizontalValues.General, 0, "123@16,152 4@16,254")]
+    [InlineData(-12d, "yyyy/m/d", XLAlignmentHorizontalValues.General, 255, "-@150.5,253 1@36,151 2@36,253")]
     [InlineData(true, "General", XLAlignmentHorizontalValues.General, 0, "TRU@24,152 E@88,254")]
     public void TextShrinkShouldWrapValues(object value, string format, XLAlignmentHorizontalValues horizontal, int rotation, string expected)
     {

@@ -4,6 +4,8 @@ internal sealed class CompactFont
 {
     public const int StandardStringCount = 391;
 
+    private const int PredefinedCharsetCount = 3;
+
     private readonly byte[] data;
     private readonly int start;
 
@@ -23,13 +25,12 @@ internal sealed class CompactFont
         TopDictionary = CompactFontDictionaryEntry.Parse(Slice(topOffset, topLength));
         IsCidKeyed = TopDictionary.Any(static x => x.Operator == CompactFontOperators.RegistryOrderingSupplement);
 
-        var charStringsOffset = (int)Find(TopDictionary, CompactFontOperators.CharStrings)![0];
-        var charStringsPos = charStringsOffset;
+        var charStringsPos = GetOffset(TopDictionary, CompactFontOperators.CharStrings);
         CharStrings = ReadIndex(ref charStringsPos);
 
         if (IsCidKeyed)
         {
-            var fontDictionaryArrayPosition = (int)Find(TopDictionary, CompactFontOperators.FontDictionaryArray)![0];
+            var fontDictionaryArrayPosition = GetOffset(TopDictionary, CompactFontOperators.FontDictionaryArray);
             var fontDictionaryArray = ReadIndex(ref fontDictionaryArrayPosition);
             for (var i = 0; i < fontDictionaryArray.Count; i++)
             {
@@ -37,7 +38,7 @@ internal sealed class CompactFont
                 FontDictionaries.Add(ReadFontDictionary(CompactFontDictionaryEntry.Parse(Slice(offset, dictionaryLength))));
             }
 
-            FontDictionarySelection = ReadFontDictionarySelection((int)Find(TopDictionary, CompactFontOperators.FontDictionarySelection)![0], CharStrings.Count);
+            FontDictionarySelection = ReadFontDictionarySelection(GetOffset(TopDictionary, CompactFontOperators.FontDictionarySelection), CharStrings.Count);
         }
         else
         {
@@ -72,8 +73,36 @@ internal sealed class CompactFont
         return Slice(offset, length);
     }
 
+    public int FindGlyph(int stringId)
+    {
+        var position = Find(TopDictionary, CompactFontOperators.Charset) is [var offset, ..] ? (int)offset : 0;
+        if (position < PredefinedCharsetCount)
+        {
+            return (position == 0) && (stringId < CharStrings.Count) ? stringId : 0;
+        }
+
+        var format = Byte(position++);
+        for (var glyph = 1; glyph < CharStrings.Count;)
+        {
+            int first = TrueTypeFont.U16(data, start + position);
+            var count = 1 + (format == 0 ? 0 : format == 1 ? Byte(position + 2) : TrueTypeFont.U16(data, start + position + 2));
+            if ((stringId >= first) && (stringId < first + count))
+            {
+                return glyph + stringId - first;
+            }
+
+            glyph += count;
+            position += 2 + format;
+        }
+
+        return 0;
+    }
+
     internal static double[]? Find(IEnumerable<CompactFontDictionaryEntry> dictionary, int @operator) =>
         dictionary.FirstOrDefault(entry => entry.Operator == @operator)?.Values;
+
+    private static int GetOffset(IEnumerable<CompactFontDictionaryEntry> dictionary, int @operator) =>
+        Find(dictionary, @operator) is [var offset, ..] ? (int)offset : throw new InvalidDataException($"Compact Font operator not found. operator=[{@operator}]");
 
     private byte Byte(int offset) => data[start + offset];
 

@@ -9,6 +9,10 @@ internal readonly record struct TextRule(int Top, int Thickness);
 internal sealed class CellFont
 {
     private const int AccountingUnderlines = 3;
+    private const int EmboldenedSizeStep = 50;
+    private const int WidthScaleBits = 16;
+    private const uint LinearWidthRounding = 1u << 15;
+    private const uint InstructedWidthRounding = LinearWidthRounding + (1u << 9);
     private const int OverhangRatio = 5;
     private const int ZeroWidthNoBreakSpace = 0xFEFF;
     private const int WordJoiner = 0x2060;
@@ -21,6 +25,11 @@ internal sealed class CellFont
 
     private readonly uint unitsPerEm;
     private readonly int boldAdvance;
+    private readonly int deviceWidths;
+    private readonly uint linearScale;
+    private readonly uint instructedScale;
+    private readonly bool isEastAsian;
+    private readonly FontPixelMetrics metrics;
 
     public TrueTypeFont Face { get; }
 
@@ -34,15 +43,15 @@ internal sealed class CellFont
 
     public int FullWidth { get; }
 
-    public int Padding { get; }
+    public int Padding => metrics.CellPadding;
 
     public int DigitWidth { get; }
 
     public int Overhang { get; }
 
-    public int Ascent { get; }
+    public int Ascent => metrics.Ascent;
 
-    public int Descent { get; }
+    public int Descent => metrics.Descent;
 
     public int RotatedAscent { get; }
 
@@ -79,33 +88,47 @@ internal sealed class CellFont
         var drawn = Face.Design.Measure(PixelSize);
         DrawnAscent = drawn.Ascent;
         DrawnDescent = drawn.Descent;
-        DigitWidth = Math.Max(1, drawn.MaxDigitWidth + (font.SimulateBold ? 1 : 0));
 
         design ??= font.SimulateBold ? Face.Design with { IsEmboldened = true } : Face.Design;
-        var metrics = design.Measure(PixelSize);
-        Padding = metrics.CellPadding;
+        isEastAsian = design.IsEastAsian;
+        metrics = design.Measure(PixelSize);
         Overhang = source.Italic ? metrics.Ascent / OverhangRatio : 0;
-        Ascent = metrics.Ascent;
-        Descent = metrics.Descent;
         RotatedAscent = design.MeasureRotatedAscent(PixelSize);
         unitsPerEm = (uint)Face.UnitsPerEm;
         boldAdvance = SimulateBold ? 1 : 0;
         FullWidth = Face.IsMonospaced ? (PixelSize + 1) / 2 * 2 : PixelSize;
+        deviceWidths = Face.FindDeviceWidths(PixelSize);
+        linearScale = CreateWidthScale(PixelSize);
+        instructedScale = SimulateBold ? CreateWidthScale(PixelSize - ((PixelSize - 1) / EmboldenedSizeStep)) : linearScale;
+        DigitWidth = MeasureDigit();
 
         Underline = source.Underline;
         Strikeout = source.Strikeout;
-        Line = CreateLine(design.IsEastAsian, metrics, PixelSize);
+        Line = CreateLine(metrics, PixelSize);
 
         var fullSize = PrintUnits.ToPrintPixelSize(font.Size, PrintUnits.FullScalePercent);
-        var full = CreateLine(design.IsEastAsian, design.Measure(fullSize), fullSize);
+        var full = CreateLine(design.Measure(fullSize), fullSize);
         LinePitch = Math.Max(1, PrintUnits.ScaleDots(full.Height, scalePercent));
         LineBaseline = LinePitch - PrintUnits.ScaleDots(full.Height - full.Baseline, scalePercent);
         LineLow = PrintUnits.ScaleDots(full.Low + FontLineMetrics.PrintRowPadding, scalePercent);
     }
 
-    private FontLineMetrics CreateLine(bool isEastAsian, FontPixelMetrics metrics, int pixelSize)
+    public (int Baseline, int Low) MeasureSuperscript(CellFont script, int rise)
     {
-        var line = FontLineMetrics.CreatePrint(metrics, pixelSize, isEastAsian);
+        var line = FontLineMetrics.CreatePrint(script.metrics with { ExternalLeading = metrics.ExternalLeading }, script.PixelSize, isEastAsian);
+        return (Math.Max(Line.Baseline, line.Baseline + rise), Math.Max(Line.Low, line.Low - rise));
+    }
+
+    public (int Baseline, int Low) MeasureSubscript(CellFont script, int drop)
+    {
+        var leading = Math.Max(0, ((metrics.ExternalLeading + 1) / 2) - FontLineMetrics.PrintRowPadding);
+        var low = Math.Max(Line.Low, script.Descent + drop + leading);
+        return (leading > 0 ? PixelSize + low - Descent : Line.Baseline, low);
+    }
+
+    private FontLineMetrics CreateLine(FontPixelMetrics pixelMetrics, int pixelSize)
+    {
+        var line = FontLineMetrics.CreatePrint(pixelMetrics, pixelSize, isEastAsian);
         if (!IsAccounting)
         {
             return line;
@@ -124,7 +147,7 @@ internal sealed class CellFont
         (codePoint < ' ') || (codePoint is ZeroWidthNoBreakSpace or WordJoiner);
 
     public int MeasureCharacter(int codePoint) =>
-        IsInvisible(codePoint) ? 0 : ToDots(Face.GetAdvanceWidth(Face.GetGlyphId(codePoint))) + boldAdvance;
+        IsInvisible(codePoint) ? 0 : ToDots(Face.GetGlyphId(codePoint)) + boldAdvance;
 
     public bool IsFullWidth(char value) =>
         !IsInvisible(value) && (Face.GetAdvanceWidth(Face.GetGlyphId(value)) == unitsPerEm);
@@ -205,7 +228,7 @@ internal sealed class CellFont
             hasMissingGlyph |= !Face.TryGetGlyphId(rune.Value, out var glyphId);
             var advance = Face.GetAdvanceWidth(glyphId);
             units += advance;
-            width += isRotated ? ToRotatedDots(advance) : ToDots(advance);
+            width += isRotated ? ToRotatedDots(advance) : ToDots(glyphId, advance);
             count++;
         }
 
@@ -227,7 +250,7 @@ internal sealed class CellFont
             {
                 hasMissingGlyph |= !Face.TryGetGlyphId(rune.Value, out var glyphId);
                 advance = Face.GetAdvanceWidth(glyphId);
-                next += ToDots(advance) + boldAdvance;
+                next += ToDots(glyphId, advance) + boldAdvance;
                 count++;
             }
 
@@ -251,8 +274,36 @@ internal sealed class CellFont
         return new TextExtent(width, Math.Abs(rest) < SpacingTolerance ? 0d : rest / count, hasMissingGlyph);
     }
 
-    private int ToDots(int advance) =>
-        advance == unitsPerEm ? FullWidth : (int)(((2u * (uint)advance * (uint)PixelSize) + unitsPerEm) / (2u * unitsPerEm));
+    private int MeasureDigit()
+    {
+        var width = 1;
+        for (var digit = '0'; digit <= '9'; digit++)
+        {
+            width = Math.Max(width, MeasureCharacter(digit));
+        }
+
+        return width;
+    }
+
+    private uint CreateWidthScale(int pixelSize) =>
+        (((uint)pixelSize << (WidthScaleBits + 1)) + unitsPerEm) / (2u * unitsPerEm);
+
+    private int ToDots(int glyphId) => ToDots(glyphId, Face.GetAdvanceWidth(glyphId));
+
+    private int ToDots(int glyphId, int advance)
+    {
+        if (deviceWidths >= 0)
+        {
+            return Face.GetDeviceWidth(deviceWidths, glyphId);
+        }
+
+        if (Face.HasNonlinearWidths && (PixelSize < Face.GetLinearSize(glyphId)))
+        {
+            return (int)((((ulong)(uint)advance * instructedScale) + InstructedWidthRounding) >> WidthScaleBits);
+        }
+
+        return advance == unitsPerEm ? FullWidth : (int)((((ulong)(uint)advance * linearScale) + LinearWidthRounding) >> WidthScaleBits);
+    }
 
     private int ToRotatedDots(int advance)
     {

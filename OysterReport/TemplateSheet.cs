@@ -139,30 +139,7 @@ public sealed class TemplateSheet
 
     public int ReplacePlaceholders(IEnumerable<IReadOnlyDictionary<string, string?>> rows)
     {
-        var positions = new Dictionary<string, (int Row, int Column)>();
-        var rowIndex = 0;
-        var count = 0;
-        foreach (var entry in rows)
-        {
-            foreach (var (key, value) in entry)
-            {
-                if (!positions.TryGetValue(key, out var pos))
-                {
-                    if (!TryFindMarkerPosition(key, out pos))
-                    {
-                        continue;
-                    }
-                    positions[key] = pos;
-                }
-
-                SetCellValueCore(pos.Row + rowIndex, pos.Column, value ?? string.Empty);
-                count++;
-            }
-
-            rowIndex++;
-        }
-
-        return count;
+        return PlaceholderReplacer.ReplaceSequentially(UnderlyingSheet, 1, Int32.MaxValue, rows);
     }
 
     public (int Row, int Column) FindMarkerPosition(string marker)

@@ -80,9 +80,6 @@ internal sealed class ExcelFormatParser
             case '\\' when code.Length > 1:
                 literal.Append(code[1]);
                 return 2;
-            case '_' when (code.Length > 1) && (code[1] == ' '):
-                literal.Append(' ');
-                return 2;
             case '_' when code.Length > 1:
                 return AddMark(LayoutMarks.Blank, code[1]);
             case '*' when code.Length > 1:
@@ -113,7 +110,7 @@ internal sealed class ExcelFormatParser
     private int AddMark(char mark, char value)
     {
         literal.Append(mark).Append(value);
-        hasMarks = true;
+        hasMarks |= (mark == LayoutMarks.Fill) || (value != ' ');
         return 2;
     }
 
@@ -387,6 +384,10 @@ internal sealed class ExcelFormatParser
     {
         FlushLiteral();
         ApplyCommas();
+        if (!hasMarks)
+        {
+            RemoveMarks();
+        }
 
         var names = DateTimeFormatInfo.InvariantInfo;
         if (type == ExcelFormatSectionType.DateTime)
@@ -414,6 +415,17 @@ internal sealed class ExcelFormatParser
             SecondDecimals = secondDecimals,
             HasAmPm = hasAmPm
         };
+    }
+
+    private void RemoveMarks()
+    {
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            if (LayoutMarks.HasMarks(tokens[i].Text))
+            {
+                tokens[i] = tokens[i] with { Text = LayoutMarks.Remove(tokens[i].Text) };
+            }
+        }
     }
 
     private int ResolveLanguage()

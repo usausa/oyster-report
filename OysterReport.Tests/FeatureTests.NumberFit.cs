@@ -46,9 +46,11 @@ public sealed partial class FeatureTests
                 cell.Style.Font.Bold = isBold;
             },
             columnWidth: 9.5d);
+        var font = File.ReadAllBytes(TestHelper.IpaExGothicFontPath);
+        TestHelper.FindFontTable(font, "head")[17] = 0x03;
 
         // Act
-        var pdfBytes = GenerateTextPdf($"{nameof(NumberFitShouldCountWidthOfBoldDigits)}_{isBold}", stream);
+        var pdfBytes = TestHelper.GeneratePdfAndSave($"{nameof(NumberFitShouldCountWidthOfBoldDigits)}_{isBold}", stream, new TestFontResolver(font));
 
         // Assert
         Assert.Equal(expected, TestHelper.GetTextPositions(pdfBytes));
@@ -108,8 +110,8 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData(1234d, "_ \"¥\"* #,##0_ ;_ \"¥\"* -#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ", XLAlignmentHorizontalValues.General, " ¥@16,254 1,234 @163,254")]
-    [InlineData(0d, "_ \"¥\"* #,##0_ ;_ \"¥\"* -#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ", XLAlignmentHorizontalValues.General, " ¥@16,254 - @386,254")]
+    [InlineData(1234d, "_ \"¥\"* #,##0_ ;_ \"¥\"* -#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ", XLAlignmentHorizontalValues.General, "¥@41,254 1,234@163,254")]
+    [InlineData(0d, "_ \"¥\"* #,##0_ ;_ \"¥\"* -#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ", XLAlignmentHorizontalValues.General, "¥@41,254 -@386,254")]
     [InlineData("あ", "_ \"¥\"* #,##0_ ;_ \"¥\"* -#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ", XLAlignmentHorizontalValues.General, " あ @16,254")]
     [InlineData(12d, "0*-", XLAlignmentHorizontalValues.General, "12---------@16,254")]
     [InlineData(12d, "*-0", XLAlignmentHorizontalValues.Center, "---------@27,254 12@328,254")]

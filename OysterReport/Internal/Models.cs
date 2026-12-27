@@ -96,6 +96,8 @@ internal sealed record ReportCellValue
 
     public bool IsRichText { get; init; }
 
+    public bool IsDrawnOnly { get; init; }
+
     // RawValue is boxed primitive / string / DateTime / TimeSpan — all immutable, so shared reference is safe.
     public ReportCellValue DeepClone() => this with { };
 }
@@ -134,8 +136,6 @@ internal sealed record ReportBorder
     public BorderLineStyle Style { get; init; } = BorderLineStyle.None;
 
     public string ColorHex { get; init; } = "#FF000000";
-
-    public double Width { get; init; } = 0.5d;
 
     public ReportBorder DeepClone() => this with { };
 }
@@ -260,6 +260,8 @@ internal sealed record ReportUnsupportedSetting
 [ExcludeFromCodeCoverage]
 internal sealed record ReportHeaderFooter
 {
+    private static readonly ReportFont DefaultFont = new();
+
     // [MEMO]: Apply Excel's header/footer margin alignment rules during PDF rendering.
     public bool AlignWithMargins { get; init; } = true;
 
@@ -280,6 +282,16 @@ internal sealed record ReportHeaderFooter
     public string? FirstHeader { get; init; }
 
     public string? FirstFooter { get; init; }
+
+    public ReportFont Font { get; init; } = DefaultFont;
+
+    public string? BodyFontName { get; init; }
+
+    public string? HeadingFontName { get; init; }
+
+    public IReadOnlyList<ArgbColor> ThemeColors { get; init; } = [];
+
+    public bool HasText => (OddHeader ?? OddFooter ?? EvenHeader ?? EvenFooter ?? FirstHeader ?? FirstFooter) is not null;
 
     public ReportHeaderFooter DeepClone() => this with { };
 }
@@ -456,7 +468,9 @@ internal sealed class ReportCell
 
     public ReportMergeInfo? Merge { get; set; }
 
-    public bool HasContent => (Value.Kind != CellValueKind.Blank) || (Merge is not null) || Style.HasVisibleFormat;
+    public bool HasText => (DisplayText.Length > 0) || (Value.LayoutText is not null);
+
+    public bool HasContent => (Value.Kind != CellValueKind.Blank) || (Merge is not null) || (Style.HasVisibleFormat && !Value.IsDrawnOnly);
 }
 
 [ExcludeFromCodeCoverage]
@@ -764,7 +778,7 @@ internal sealed class ReportSheet
             return existing;
         }
 
-        var cell = new ReportCell { Row = row, Column = column, Style = GetColumnStyle(column), Merge = ResolveMerge(row, column) };
+        var cell = new ReportCell { Row = row, Column = column, Style = GetRowDefinition(row)?.Style ?? GetColumnStyle(column), Merge = ResolveMerge(row, column) };
         AddCell(cell);
         return cell;
     }

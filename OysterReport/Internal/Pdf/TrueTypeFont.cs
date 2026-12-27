@@ -1,29 +1,48 @@
 namespace OysterReport.Internal.Pdf;
 
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
 
 internal sealed class TrueTypeFont
 {
     private const int MonospacedProportion = 9;
+    private const int NonlinearWidthFlags = 0x0014;
+    private const int LinearThresholdHeaderLength = 4;
+    private const int DeviceMetricsHeaderLength = 8;
+    private const int DeviceRecordHeaderLength = 2;
+    private const int FontHeaderLength = 54;
+    private const int MaximumProfileLength = 6;
+    private const int HorizontalHeaderLength = 36;
     private const int VerticalHeaderLength = 36;
     private const int GlyphHeaderLength = 10;
+    private const int CharacterGroupLength = 12;
+
+    private const int SymbolOffset = 0xF000;
+    private const int SymbolCount = 0x100;
+    private const int WindowsExtensionStart = 0x80;
+    private const string WindowsExtensions = "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008DŽ\u008F\u0090‘’“”•–—˜™š›œ\u009DžŸ";
 
     private readonly byte[] data;
     private readonly Dictionary<string, (int Offset, int Length)> tables;
     private readonly CharacterMap cmap = new();
+    private readonly ConcurrentDictionary<bool, TrueTypeFont>? weights;
+    private readonly FontVariation? variation;
     private uint[] loca = [];
-    private int glyphOffset;
+    private (int Offset, int Length) glyf;
     private bool hasPostScriptName;
     private ushort[] advanceWidths = [];
+    private int linearSizes = -1;
     private short[] leftSideBearings = [];
 
     public int UnitsPerEm { get; private set; }
 
     public int NumGlyphs { get; private set; }
 
-    public bool IsCompactFont { get; private set; }
+    public bool IsCompactFont { get; private init; }
+
+    public bool HasInstructions => variation is null;
 
     public CompactFont? CompactFont { get; private set; }
 
@@ -60,11 +79,11 @@ internal sealed class TrueTypeFont
 
     public int CellDescent { get; private set; }
 
-    public int CellSpace { get; private set; }
-
     public string PostScriptName { get; private set; } = "Font";
 
     public bool IsMonospaced { get; private set; }
+
+    public bool HasNonlinearWidths { get; private set; }
 
     [field: MaybeNull]
     public FontDesign Design => field ??= FontDesign.Create(this);
@@ -72,13 +91,27 @@ internal sealed class TrueTypeFont
     [field: MaybeNull]
     private Dictionary<int, int> VerticalGlyphs => field ??= VerticalGlyphReader.Read(this);
 
-    private TrueTypeFont(byte[] data, Dictionary<string, (int Offset, int Length)> tables)
+    private TrueTypeFont(byte[] data, Dictionary<string, (int Offset, int Length)> tables, FontVariation? variation = null)
     {
         this.data = data;
         this.tables = tables;
+        this.variation = variation;
+        weights = (variation is null) && tables.ContainsKey("fvar") && tables.ContainsKey("HVAR") ? new ConcurrentDictionary<bool, TrueTypeFont>() : null;
     }
 
     public static TrueTypeFont Load(byte[] data, int faceIndex = 0)
+    {
+        try
+        {
+            return LoadCore(data, faceIndex);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or OverflowException)
+        {
+            throw new InvalidDataException("Corrupted font data.", ex);
+        }
+    }
+
+    private static TrueTypeFont LoadCore(byte[] data, int faceIndex)
     {
         var offset = 0;
         if (U32(data, 0) == 0x74746366)
@@ -97,7 +130,11 @@ internal sealed class TrueTypeFont
         for (var i = 0; i < numTables; i++)
         {
             var rec = offset + 12 + (i * 16);
-            tables[Encoding.ASCII.GetString(data, rec, 4)] = ((int)U32(data, rec + 8), (int)U32(data, rec + 12));
+            uint start = U32(data, rec + 8), length = U32(data, rec + 12);
+            if ((ulong)start + length <= (uint)data.Length)
+            {
+                tables[Encoding.ASCII.GetString(data, rec, 4)] = ((int)start, (int)length);
+            }
         }
 
         var font = new TrueTypeFont(data, tables) { IsCompactFont = U32(data, offset) == 0x4F54544F };
@@ -113,21 +150,57 @@ internal sealed class TrueTypeFont
         return font;
     }
 
+    public TrueTypeFont SelectWeight(bool isBold) => weights is null ? this : weights.GetOrAdd(isBold, CreateWeight);
+
+    private TrueTypeFont CreateWeight(bool isBold)
+    {
+        try
+        {
+            if (FontVariation.Create(this, isBold) is not { } selected)
+            {
+                return this;
+            }
+
+            var font = new TrueTypeFont(data, tables, selected);
+            font.ParseMetrics();
+            selected.AdjustWidths(font.advanceWidths);
+            if (loca.Length > 0)
+            {
+                font.ParseOutlines();
+                font.PostScriptName = $"{PostScriptName.Split('-')[0]}-{(isBold ? "Bold" : "Regular")}";
+            }
+
+            return font;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or OverflowException)
+        {
+            throw new InvalidDataException($"Invalid font data. name=[{PostScriptName}]", ex);
+        }
+    }
+
     private void ParseMetrics()
     {
-        var head = Table("head");
+        var head = Table("head", FontHeaderLength);
         UnitsPerEm = U16(data, head + 18);
         XMin = S16(data, head + 36);
         YMin = S16(data, head + 38);
         XMax = S16(data, head + 40);
         YMax = S16(data, head + 42);
 
-        NumGlyphs = U16(data, Table("maxp") + 4);
+        NumGlyphs = U16(data, Table("maxp", MaximumProfileLength) + 4);
+        if ((UnitsPerEm == 0) || (NumGlyphs == 0))
+        {
+            throw new InvalidDataException($"Invalid font header. unitsPerEm=[{UnitsPerEm}], numGlyphs=[{NumGlyphs}]");
+        }
 
-        var hhea = Table("hhea");
+        if (tables.TryGetValue("LTSH", out var ltsh) && (ltsh.Length >= LinearThresholdHeaderLength + NumGlyphs))
+        {
+            linearSizes = ltsh.Offset + LinearThresholdHeaderLength;
+        }
+
+        var hhea = Table("hhea", HorizontalHeaderLength);
         var hheaAscender = S16(data, hhea + 4);
         var hheaDescender = S16(data, hhea + 6);
-        var hheaLineGap = S16(data, hhea + 8);
         int numberOfHMetrics = U16(data, hhea + 34);
 
         var hmtx = Table("hmtx");
@@ -178,30 +251,28 @@ internal sealed class TrueTypeFont
             }
         }
 
+        HasNonlinearWidths = (variation is null) && !IsMonospaced && ((U16(data, head + 16) & NonlinearWidthFlags) != 0);
+
         var os2SeemsToBeEmpty = typoAscender == 0 && typoDescender == 0 && typoLineGap == 0;
         var useTypoMetrics = (fsSelection & 128) != 0;
         if (!os2SeemsToBeEmpty && useTypoMetrics)
         {
             CellAscent = typoAscender + typoLineGap;
             CellDescent = -typoDescender;
-            CellSpace = typoAscender + typoLineGap - typoDescender;
         }
         else
         {
             int ascender = hheaAscender;
             var descender = Math.Abs((int)hheaDescender);
-            var lineGap = Math.Max((short)0, hheaLineGap);
             if (!os2SeemsToBeEmpty)
             {
                 CellAscent = winAscent;
                 CellDescent = winDescent;
-                CellSpace = Math.Max(lineGap + ascender + descender, winAscent + winDescent);
             }
             else
             {
                 CellAscent = ascender;
                 CellDescent = descender;
-                CellSpace = ascender + descender + lineGap;
             }
         }
 
@@ -223,7 +294,7 @@ internal sealed class TrueTypeFont
         ParseName();
         if (IsCompactFont)
         {
-            var (offset, length) = tables["CFF "];
+            var (offset, length) = FindTable("CFF ");
             CompactFont = new CompactFont(data, offset, length);
             if (!hasPostScriptName)
             {
@@ -235,7 +306,7 @@ internal sealed class TrueTypeFont
         }
 
         var isShortFormat = S16(data, Table("head") + 50) == 0;
-        glyphOffset = Table("glyf");
+        glyf = FindTable("glyf");
         var locaOffset = Table("loca");
         loca = new uint[NumGlyphs + 1];
         for (var g = 0; g <= NumGlyphs; g++)
@@ -244,8 +315,10 @@ internal sealed class TrueTypeFont
         }
     }
 
-    private int Table(string tag) =>
-        tables.TryGetValue(tag, out var t) ? t.Offset : throw new InvalidDataException($"Font table not found. tag=[{tag}]");
+    private int Table(string tag, int minLength = 0) => FindTable(tag, minLength).Offset;
+
+    private (int Offset, int Length) FindTable(string tag, int minLength = 0) =>
+        tables.TryGetValue(tag, out var t) && (t.Length >= minLength) ? t : throw new InvalidDataException($"Font table not found. tag=[{tag}]");
 
     private void ParseName()
     {
@@ -318,32 +391,47 @@ internal sealed class TrueTypeFont
 
         if (U16(data, best) == 12)
         {
-            var groups = (int)U32(data, best + 12);
-            for (var i = 0; i < groups; i++)
-            {
-                var g = best + 16 + (i * 12);
-                uint start = U32(data, g), end = U32(data, g + 4), gid = U32(data, g + 8);
-                for (var c = start; c <= end; c++)
-                {
-                    cmap.Set((int)c, (ushort)(gid + (c - start)));
-                }
-            }
-
+            ReadCharacterGroups(data.AsSpan(best + 16, checked((int)U32(data, best + 12) * CharacterGroupLength)));
             return;
         }
 
-        var segCount = U16(data, best + 6) / 2;
-        var endCodes = best + 14;
+        ReadCharacterSegments(best);
+        if (bestScore == 0)
+        {
+            AddSymbolCharacters();
+        }
+    }
+
+    private void ReadCharacterGroups(ReadOnlySpan<byte> groups)
+    {
+        var next = 0u;
+        for (; !groups.IsEmpty; groups = groups[CharacterGroupLength..])
+        {
+            uint start = U32(groups, 0), end = Math.Min(U32(groups, 4), CharacterMap.MaxCodePoint), gid = U32(groups, 8);
+            for (var c = Math.Max(start, next); c <= end; c++)
+            {
+                SetGlyph((int)c, gid + (c - start));
+            }
+
+            next = Math.Max(next, end + 1);
+        }
+    }
+
+    private void ReadCharacterSegments(int table)
+    {
+        var segCount = U16(data, table + 6) / 2;
+        var endCodes = table + 14;
         var startCodes = endCodes + (segCount * 2) + 2;
         var idDeltas = startCodes + (segCount * 2);
         var idRangeOffsets = idDeltas + (segCount * 2);
+        var next = 0;
         for (var s = 0; s < segCount; s++)
         {
             int end = U16(data, endCodes + (s * 2));
             int start = U16(data, startCodes + (s * 2));
             var delta = S16(data, idDeltas + (s * 2));
             int rangeOffset = U16(data, idRangeOffsets + (s * 2));
-            for (var c = start; c <= end && c != 0xFFFF; c++)
+            for (var c = Math.Max(start, next); (c <= end) && (c != 0xFFFF); c++)
             {
                 int gid;
                 if (rangeOffset == 0)
@@ -359,11 +447,39 @@ internal sealed class TrueTypeFont
                     }
                 }
 
-                if (gid != 0)
-                {
-                    cmap.Set(c, (ushort)gid);
-                }
+                SetGlyph(c, (uint)gid);
             }
+
+            next = Math.Max(next, end + 1);
+        }
+    }
+
+    private void SetGlyph(int codePoint, uint glyphId)
+    {
+        if ((glyphId != 0) && (glyphId < NumGlyphs))
+        {
+            cmap.Set(codePoint, (ushort)glyphId);
+        }
+    }
+
+    private void AddSymbolCharacters()
+    {
+        for (var code = 0; code < SymbolCount; code++)
+        {
+            AddSymbolCharacter(code, code);
+        }
+
+        for (var i = 0; i < WindowsExtensions.Length; i++)
+        {
+            AddSymbolCharacter(WindowsExtensions[i], WindowsExtensionStart + i);
+        }
+    }
+
+    private void AddSymbolCharacter(int codePoint, int code)
+    {
+        if (!cmap.TryGet(codePoint, out _) && cmap.TryGet(SymbolOffset + code, out var glyphId))
+        {
+            cmap.Set(codePoint, glyphId);
         }
     }
 
@@ -377,24 +493,31 @@ internal sealed class TrueTypeFont
             return null;
         }
 
-        var count = (int)U32(data, 8);
-        for (var face = 0; face < count; face++)
+        try
         {
-            var offset = (int)U32(data, 12 + (face * 4));
-            int numTables = U16(data, offset + 4);
-            for (var i = 0; i < numTables; i++)
+            var count = (int)U32(data, 8);
+            for (var face = 0; face < count; face++)
             {
-                var rec = offset + 12 + (i * 16);
-                if (Encoding.ASCII.GetString(data, rec, 4) != "name")
+                var offset = (int)U32(data, 12 + (face * 4));
+                int numTables = U16(data, offset + 4);
+                for (var i = 0; i < numTables; i++)
                 {
-                    continue;
-                }
+                    var rec = offset + 12 + (i * 16);
+                    if (Encoding.ASCII.GetString(data, rec, 4) != "name")
+                    {
+                        continue;
+                    }
 
-                if (ReadNames(data, (int)U32(data, rec + 8)).Contains(name, StringComparer.OrdinalIgnoreCase))
-                {
-                    return face;
+                    if (ReadNames(data, (int)U32(data, rec + 8)).Contains(name, StringComparer.OrdinalIgnoreCase))
+                    {
+                        return face;
+                    }
                 }
             }
+        }
+        catch (ArgumentException)
+        {
+            return null;
         }
 
         return null;
@@ -438,6 +561,31 @@ internal sealed class TrueTypeFont
 
     public int GetAdvanceWidth(int glyphId) => advanceWidths[glyphId];
 
+    public int GetLinearSize(int glyphId) => linearSizes < 0 ? Int32.MaxValue : data[linearSizes + glyphId];
+
+    public int GetDeviceWidth(int deviceWidths, int glyphId) => data[deviceWidths + glyphId];
+
+    public int FindDeviceWidths(int pixelSize)
+    {
+        if ((variation is not null) || !tables.TryGetValue("hdmx", out var table) || (table.Length < DeviceMetricsHeaderLength))
+        {
+            return -1;
+        }
+
+        var recordSize = U32(data, table.Offset + 4);
+        var count = recordSize < DeviceRecordHeaderLength + NumGlyphs ? 0 : Math.Min(U16(data, table.Offset + 2), (table.Length - DeviceMetricsHeaderLength) / recordSize);
+        for (var i = 0; i < count; i++)
+        {
+            var record = table.Offset + DeviceMetricsHeaderLength + (i * (int)recordSize);
+            if (data[record] == pixelSize)
+            {
+                return record + DeviceRecordHeaderLength;
+            }
+        }
+
+        return -1;
+    }
+
     public int GetAdvanceHeight(int glyphId)
     {
         var header = GetTable("vhea");
@@ -446,10 +594,18 @@ internal sealed class TrueTypeFont
         return (offset >= 0) && (offset + 2 <= metrics.Length) ? U16(metrics, offset) : UnitsPerEm;
     }
 
-    public short GetLeftSideBearing(int glyphId) => leftSideBearings[glyphId];
+    public short GetLeftSideBearing(int glyphId) => variation?.GetGlyph(glyphId).LeftSideBearing ?? leftSideBearings[glyphId];
 
-    public ReadOnlySpan<byte> GetGlyphData(int glyphId) =>
-        data.AsSpan(glyphOffset + (int)loca[glyphId], (int)(loca[glyphId + 1] - loca[glyphId]));
+    public ReadOnlySpan<byte> GetGlyphData(int glyphId)
+    {
+        if (variation is not null)
+        {
+            return variation.GetGlyph(glyphId).Data;
+        }
+
+        uint start = loca[glyphId], end = loca[glyphId + 1];
+        return (start < end) && (end <= glyf.Length) ? data.AsSpan(glyf.Offset + (int)start, (int)(end - start)) : [];
+    }
 
     public bool TryGetGlyphBounds(int glyphId, out TextBox bounds)
     {
@@ -470,30 +626,15 @@ internal sealed class TrueTypeFont
 
 internal sealed class CharacterMap
 {
+    public const int MaxCodePoint = 0x10FFFF;
+
     private const int PageShift = 8;
     private const int PageMask = (1 << PageShift) - 1;
-    private const int MaxCodePoint = 0x10FFFF;
 
     private readonly ushort[]?[] pages = new ushort[]?[(MaxCodePoint >> PageShift) + 1];
 
-    private Dictionary<int, ushort>? overflow;
-
     public void Set(int codePoint, ushort glyphId)
     {
-        if (((uint)codePoint > MaxCodePoint) || (glyphId == UInt16.MaxValue))
-        {
-            overflow ??= [];
-            overflow[codePoint] = glyphId;
-            if ((uint)codePoint <= MaxCodePoint)
-            {
-                var existing = pages[codePoint >> PageShift];
-                existing?[codePoint & PageMask] = 0;
-            }
-
-            return;
-        }
-
-        overflow?.Remove(codePoint);
         var page = pages[codePoint >> PageShift] ??= new ushort[PageMask + 1];
         page[codePoint & PageMask] = (ushort)(glyphId + 1);
     }
@@ -512,11 +653,6 @@ internal sealed class CharacterMap
                     return true;
                 }
             }
-        }
-
-        if ((overflow is not null) && overflow.TryGetValue(codePoint, out glyphId))
-        {
-            return true;
         }
 
         glyphId = 0;

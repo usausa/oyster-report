@@ -270,6 +270,234 @@ public sealed partial class FeatureTests
         Assert.Equal("yes", sheet.GetCellText(1, 1));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ReplacePlaceholdersSequentialShouldKeepTextAroundMarkers(bool isExpanded, bool isRange)
+    {
+        // Arrange: the rows are blank below the markers, or are copied before filling
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A2").Value = "{{Code}}:{{Name}}";
+            sheet.Cell("B2").Value = "{{Amount}} yen";
+            sheet.Cell("C2").Value = "{{Memo}}";
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+        if (isExpanded)
+        {
+            sheet.FindRow("Code").InsertCopyBelow().InsertCopyBelow();
+        }
+
+        var rows = Enumerable.Range(1, 3).Select(static x => new Dictionary<string, string?> { ["Name"] = $"N{x}", ["Code"] = $"C{x}", ["Amount"] = $"{x}00", ["Memo"] = $"M{x}" });
+
+        // Act
+        var count = isRange ? sheet.GetRows(2, 4).ReplacePlaceholders(rows) : sheet.ReplacePlaceholders(rows);
+
+        // Assert
+        Assert.Equal(12, count);
+        for (var i = 1; i <= 3; i++)
+        {
+            Assert.Equal($"C{i}:N{i}", sheet.GetCellText(i + 1, 1));
+            Assert.Equal($"{i}00 yen", sheet.GetCellText(i + 1, 2));
+            Assert.Equal($"M{i}", sheet.GetCellText(i + 1, 3));
+        }
+
+        Assert.Equal(string.Empty, sheet.GetCellText(5, 1));
+    }
+
+    [Theory]
+    [InlineData("Total", false)]
+    [InlineData("Total", true)]
+    [InlineData("{{Total}}", false)]
+    [InlineData("{{Total}} yen", true)]
+    public void ReplacePlaceholdersSequentialShouldNotOverwriteValueBelowRows(string value, bool isRange)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("B2").Value = "{{Item}}";
+            sheet.Cell("B3").Value = " ";
+            sheet.Cell("B5").Value = value;
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+        var rows = Enumerable.Range(1, 4).Select(static x => new Dictionary<string, string?> { ["Item"] = $"I{x}" });
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => isRange ? sheet.GetRows(2, 2).ReplacePlaceholders(rows) : sheet.ReplacePlaceholders(rows));
+
+        // Assert
+        Assert.Contains("sheet=[Report], cell=[B5]", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(["I1", "I2", "I3", value], Enumerable.Range(2, 4).Select(x => sheet.GetCellText(x, 2)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(":")]
+    public void ReplacePlaceholdersSequentialShouldNotOverwritePreviousRowOfSameColumn(string suffix)
+    {
+        // Arrange: a record of two rows cannot be repeated without copying the rows
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = "{{Name}}" + suffix;
+            sheet.Cell("A2").Value = "{{Address}}" + suffix;
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+        var row = new Dictionary<string, string?> { ["Name"] = "N", ["Address"] = "A" };
+
+        // Act / Assert
+        Assert.Throws<InvalidOperationException>(() => sheet.ReplacePlaceholders([row, row]));
+        Assert.Equal("A" + suffix, sheet.GetCellText(2, 1));
+    }
+
+    [Fact]
+    public void ReplacePlaceholdersSequentialShouldKeepMarkersWithoutRows()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook => workbook.AddWorksheet("Report").Cell("A1").Value = "{{Item}}");
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+
+        // Act
+        var count = sheet.ReplacePlaceholders([]);
+
+        // Assert
+        Assert.Equal(0, count);
+        Assert.Equal("{{Item}}", sheet.GetCellText(1, 1));
+        sheet.FindRow("Item").Delete();
+        Assert.False(sheet.TryFindMarkerPosition("Item", out _));
+    }
+
+    [Fact]
+    public void ReplacePlaceholdersSequentialShouldAllowRowsWithoutSomeKeys()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = "{{Item}}";
+            sheet.Cell("B1").Value = "{{Code}}/{{Memo}}";
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+
+        // Act
+        var count = sheet.ReplacePlaceholders(
+        [
+            new Dictionary<string, string?> { ["Item"] = "I1" },
+            new Dictionary<string, string?> { ["Code"] = "C2" },
+            new Dictionary<string, string?> { ["Memo"] = "M3", ["Code"] = null, ["Item"] = "I3" }
+        ]);
+
+        // Assert
+        Assert.Equal(5, count);
+        Assert.Equal(["I1", string.Empty, "I3"], Enumerable.Range(1, 3).Select(x => sheet.GetCellText(x, 1)));
+        Assert.Equal(["{{Code}}/{{Memo}}", "C2/{{Memo}}", "/M3"], Enumerable.Range(1, 3).Select(x => sheet.GetCellText(x, 2)));
+    }
+
+    [Theory]
+    [InlineData("{{Item}}", "{{Code}}{{Item}}", "I1|C1I1|I2|C2I2")]
+    [InlineData("{{Code}}{{Item}}", "{{Item}}", "C1I1|{{Item}}|C2I2|")]
+    public void ReplacePlaceholdersSequentialShouldStartFromFirstCellOfMarker(string first, string second, string expected)
+    {
+        // Arrange: the marker of the item is in two cells
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = first;
+            sheet.Cell("B1").Value = second;
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+        var rows = Enumerable.Range(1, 2).Select(static x => new Dictionary<string, string?> { ["Code"] = $"C{x}", ["Item"] = $"I{x}" });
+
+        // Act
+        sheet.ReplacePlaceholders(rows);
+
+        // Assert
+        Assert.Equal(expected, string.Join('|', from row in Enumerable.Range(1, 2) from column in Enumerable.Range(1, 2) select sheet.GetCellText(row, column)));
+    }
+
+    [Theory]
+    [InlineData("Code", "Name")]
+    [InlineData("Name", "Code")]
+    public void ReplacePlaceholdersSequentialShouldStartFromFirstFilledCellOfMarker(string first, string second)
+    {
+        // Arrange: the marker of the memo is used after its cells are filled
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = "{{Code}}{{Memo}}";
+            sheet.Cell("B1").Value = "{{Name}}{{Memo}}";
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+
+        // Act
+        sheet.ReplacePlaceholders([new Dictionary<string, string?> { [first] = "1", [second] = "1" }, new Dictionary<string, string?> { ["Memo"] = "M" }]);
+
+        // Assert
+        Assert.Equal("{{Code}}M", sheet.GetCellText(2, 1));
+        Assert.Equal(string.Empty, sheet.GetCellText(2, 2));
+    }
+
+    [Fact]
+    public void ReplacePlaceholdersSequentialShouldFindMarkersInRange()
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(static workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = "{{Item}}";
+            sheet.Cell("A3").Value = "{{Item}}";
+            sheet.Cell("A5").Value = "{{Total}}";
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+
+        // Act
+        var count = sheet.GetRows(3, 4).ReplacePlaceholders([new Dictionary<string, string?> { ["Item"] = "I", ["Total"] = "T" }]);
+
+        // Assert
+        Assert.Equal(1, count);
+        Assert.Equal("{{Item}}", sheet.GetCellText(1, 1));
+        Assert.Equal("I", sheet.GetCellText(3, 1));
+        Assert.Equal("{{Total}}", sheet.GetCellText(5, 1));
+    }
+
+    [Theory]
+    [InlineData("{{{Item}}}", "{I}")]
+    [InlineData("{{Unknown{{Item}}", "{{UnknownI")]
+    public void ReplacePlaceholdersShouldFindMarkerAfterOtherBraces(string text, string expected)
+    {
+        // Arrange
+        using var stream = TestWorkbookFactory.CreateWorkbook(workbook =>
+        {
+            var sheet = workbook.AddWorksheet("Report");
+            sheet.Cell("A1").Value = text;
+            sheet.Cell("B1").Value = text;
+        });
+        using var workbook = new TemplateWorkbook(stream);
+        var sheet = Assert.Single(workbook.Sheets);
+        var values = new Dictionary<string, string?> { ["Item"] = "I" };
+
+        // Act
+        sheet.ReplacePlaceholders([values]);
+        var filled = sheet.GetCellText(1, 1);
+        sheet.ReplacePlaceholders(values);
+
+        // Assert
+        Assert.Equal(expected, filled);
+        Assert.Equal(expected, sheet.GetCellText(1, 2));
+    }
+
     [Fact]
     public void ReplacePlaceholdersShouldCountCellsPerKeyAndReplaceAllInOnePass()
     {

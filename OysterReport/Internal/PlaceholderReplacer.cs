@@ -41,6 +41,95 @@ internal static class PlaceholderReplacer
         return count;
     }
 
+    public static int ReplaceSequentially(ReportSheet sheet, int startRow, int endRow, IEnumerable<IReadOnlyDictionary<string, string?>> rows)
+    {
+        Dictionary<string, SequentialTarget>? targets = null;
+        List<(int Row, int Column)>? sharedCells = null;
+        List<string>? replacedKeys = null;
+        var rowIndex = 0;
+        var count = 0;
+        foreach (var entry in rows)
+        {
+            targets ??= new Dictionary<string, SequentialTarget>(entry.Count, StringComparer.Ordinal);
+            sharedCells?.Clear();
+            foreach (var (key, value) in entry)
+            {
+                if (!targets.TryGetValue(key, out var target))
+                {
+                    target = FindSequentialTarget(sheet, startRow, endRow, key, targets);
+                    targets[key] = target;
+                }
+
+                if (target.Text is null)
+                {
+                    continue;
+                }
+
+                var row = target.Row + rowIndex;
+                var cell = sheet.FindCell(row, target.Column);
+                var text = cell is null ? string.Empty : cell.DisplayText;
+                var isBlank = String.IsNullOrWhiteSpace(text);
+                string replaced;
+                if ((target.Text.Length == key.Length + 4) && (isBlank || String.Equals(text, target.Text, StringComparison.Ordinal)))
+                {
+                    replaced = value ?? string.Empty;
+                    count++;
+                }
+                else
+                {
+                    sharedCells ??= [];
+                    if (sharedCells.Contains((row, target.Column)))
+                    {
+                        continue;
+                    }
+
+                    sharedCells.Add((row, target.Column));
+                    replacedKeys ??= [];
+                    replacedKeys.Clear();
+                    replaced = ReplaceText(isBlank ? target.Text : text, EnsureOrdinalLookup(entry), replacedKeys);
+                    if (replacedKeys.Count == 0)
+                    {
+                        throw new InvalidOperationException($"Cell to fill already has a value. Insert rows with InsertCopyBelow before filling. sheet=[{sheet.Name}], cell=[{AddressHelper.ToAddress(row, target.Column)}]");
+                    }
+
+                    count += replacedKeys.Count;
+                }
+
+                TemplateSheet.SetCellText(cell ?? sheet.GetOrAddCell(row, target.Column), replaced);
+            }
+
+            rowIndex++;
+        }
+
+        return count;
+    }
+
+    private static SequentialTarget FindSequentialTarget(ReportSheet sheet, int startRow, int endRow, string marker, Dictionary<string, SequentialTarget> targets)
+    {
+        var placeholder = "{{" + marker + "}}";
+        var found = default(SequentialTarget);
+        foreach (var cell in sheet.Cells)
+        {
+            if ((cell.Row >= startRow) && (cell.Row <= endRow) && cell.DisplayText.Contains(placeholder, StringComparison.Ordinal))
+            {
+                found = new SequentialTarget(cell.Row, cell.Column, cell.DisplayText);
+                break;
+            }
+        }
+
+        // The markers of the filled cells are already replaced
+        foreach (var (_, target) in targets)
+        {
+            if ((target.Text is not null) && target.Text.Contains(placeholder, StringComparison.Ordinal) &&
+                ((found.Text is null) || ((target.Row, target.Column).CompareTo((found.Row, found.Column)) <= 0)))
+            {
+                found = target;
+            }
+        }
+
+        return found;
+    }
+
     public static int ReplaceWithImageInRows(ReportSheet sheet, int startRow, int endRow, string marker, ReadOnlyMemory<byte> imageBytes, ReportImageFit fit)
     {
         var placeholder = "{{" + marker + "}}";
@@ -177,9 +266,9 @@ internal static class PlaceholderReplacer
             }
             else
             {
-                // Unknown marker: keep it and continue right after the opening braces
+                // Unknown marker: keep it and continue right after the first opening brace
                 // so overlapping candidates (e.g. "{{A{{B}}") are still found
-                searchPos = open + 2;
+                searchPos = open + 1;
             }
         }
 
@@ -205,4 +294,6 @@ internal static class PlaceholderReplacer
 
         keys.Add(key);
     }
+
+    private readonly record struct SequentialTarget(int Row, int Column, string? Text);
 }

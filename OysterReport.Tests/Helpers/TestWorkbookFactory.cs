@@ -60,6 +60,15 @@ internal static class TestWorkbookFactory
         }
     }
 
+    // Returns the index of the added cell format
+    public static uint AddFillFormat(SpreadsheetDocument document, string color)
+    {
+        var stylesheet = document.WorkbookPart!.WorkbookStylesPart!.Stylesheet!;
+        stylesheet.Fills!.Append(new Fill(new PatternFill(new ForegroundColor { Rgb = color }) { PatternType = PatternValues.Solid }));
+        stylesheet.CellFormats!.Append(new CellFormat { FillId = (uint)stylesheet.Fills.Elements<Fill>().Count() - 1, ApplyFill = true });
+        return (uint)stylesheet.CellFormats.Elements<CellFormat>().Count() - 1;
+    }
+
     public static void SetDefinedNames(SpreadsheetDocument document, params IEnumerable<DefinedName> names) =>
         document.WorkbookPart!.Workbook!.DefinedNames = new DefinedNames(names);
 

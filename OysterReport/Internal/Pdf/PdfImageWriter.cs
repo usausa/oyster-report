@@ -13,7 +13,7 @@ internal static class PdfImageWriter
         {
             return WriteCore(doc, bytes);
         }
-        catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException or OverflowException)
+        catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException or ArithmeticException or IOException)
         {
             throw new InvalidDataException("Corrupted image data.", ex);
         }
@@ -79,20 +79,24 @@ internal static class PdfImageWriter
                 pos++;
             }
 
-            int marker = TrueTypeFont.U16(jpeg, pos);
-            pos += 2;
-            if (marker is (>= 0xFFD0 and <= 0xFFD9) or 0xFF01 or 0xFFFF)
+            while ((pos < jpeg.Length) && (jpeg[pos] == 0xFF))
+            {
+                pos++;
+            }
+
+            var marker = jpeg[pos++];
+            if (marker is (>= 0xD0 and <= 0xD9) or 0x00 or 0x01)
             {
                 continue;
             }
 
             int length = TrueTypeFont.U16(jpeg, pos);
-            if (marker == 0xFFEE && length >= 12 && Encoding.ASCII.GetString(jpeg, pos + 2, 5) == "Adobe")
+            if ((marker == 0xEE) && (length >= 12) && (Encoding.ASCII.GetString(jpeg, pos + 2, 5) == "Adobe"))
             {
                 adobe = true;
             }
 
-            if (marker is >= 0xFFC0 and <= 0xFFCF and not 0xFFC4 and not 0xFFC8 and not 0xFFCC)
+            if (marker is >= 0xC0 and <= 0xCF and not 0xC4 and not 0xC8 and not 0xCC)
             {
                 bits = jpeg[pos + 2];
                 height = TrueTypeFont.U16(jpeg, pos + 3);
@@ -106,7 +110,7 @@ internal static class PdfImageWriter
 
         if (width == 0 || height == 0)
         {
-            throw new InvalidOperationException("Invalid JPEG (no SOF marker).");
+            throw new InvalidDataException("Invalid JPEG (no SOF marker).");
         }
 
         var cs = components switch { 1 => "/DeviceGray", 4 => "/DeviceCMYK", _ => "/DeviceRGB" };
@@ -154,6 +158,11 @@ internal static class PdfImageWriter
             }
 
             pos += 12 + len;
+        }
+
+        if ((width <= 0) || (height <= 0))
+        {
+            throw new InvalidDataException($"Corrupted image data. width=[{width}], height=[{height}]");
         }
 
         var hasAlpha = colorType is 4 or 6;

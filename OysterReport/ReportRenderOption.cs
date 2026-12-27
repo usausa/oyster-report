@@ -18,8 +18,8 @@ public sealed record ReportRenderOption
     // Default font size for cell text (pt)
     public double DefaultCellFontSize { get; set; } = 11d;
 
-    // Default font size for headers and footers (pt)
-    public double HeaderFooterFontSize { get; set; } = 9d;
+    // Default font size for headers and footers (pt); null uses the standard font size of the workbook
+    public double? HeaderFooterFontSize { get; set; }
 
     // Fallback font candidates used when rendering headers and footers.
     public IReadOnlyList<string> HeaderFooterFallbackFonts { get; set; } =
@@ -38,16 +38,16 @@ public sealed record ReportRenderOption
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
     // Drawing width for Thick borders (pt)
-    public double ThickBorderWidth { get; set; } = 2.25d;
+    public double ThickBorderWidth { get; set; } = 2.88d;
 
     // Drawing width for Medium borders (pt)
-    public double MediumBorderWidth { get; set; } = 1.5d;
+    public double MediumBorderWidth { get; set; } = 1.92d;
 
     // Drawing width for regular borders (pt)
-    public double NormalBorderWidth { get; set; } = 0.75d;
+    public double NormalBorderWidth { get; set; } = 0.96d;
 
-    // Drawing width for Hair borders (pt)
-    public double HairBorderWidth { get; set; } = 0.25d;
+    // Drawing width for Hair borders (pt); not scaled with the page
+    public double HairBorderWidth { get; set; } = 0.12d;
 
     // Underline drawing width (pt)
     public double UnderlineWidth { get; set; } = 0.5d;

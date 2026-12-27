@@ -19,6 +19,9 @@ internal static partial class TestHelper
     private static readonly string TestOutputDirectory =
         Path.Combine(AppContext.BaseDirectory, "TestOutput");
 
+    public static string VariableFontPath =>
+        Path.Combine(AppContext.BaseDirectory, "Assets", "OysterTestVariableFont.ttf");
+
     public static string IpaExGothicFontPath =>
         Path.Combine(AppContext.BaseDirectory, "ipaexg.ttf");
 
@@ -26,6 +29,38 @@ internal static partial class TestHelper
     {
         var record = font.AsSpan(12 + font.AsSpan(12).IndexOf(Encoding.ASCII.GetBytes(tag)));
         return font.AsSpan((int)BinaryPrimitives.ReadUInt32BigEndian(record[8..]), (int)BinaryPrimitives.ReadUInt32BigEndian(record[12..]));
+    }
+
+    public static byte[] AddFontTables(byte[] font, params (string Tag, byte[] Data)[] tables)
+    {
+        int count = BinaryPrimitives.ReadUInt16BigEndian(font.AsSpan(4));
+        var directorySize = 12 + (count * 16);
+        var shift = tables.Length * 16;
+        var result = new List<byte>([.. font.AsSpan(0, directorySize), .. new byte[shift], .. font.AsSpan(directorySize)]);
+        var offsets = tables.Select(x =>
+        {
+            var offset = result.Count;
+            result.AddRange(x.Data);
+            return offset;
+        }).ToList();
+
+        var bytes = result.ToArray();
+        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(4), (ushort)(count + tables.Length));
+        for (var i = 0; i < count; i++)
+        {
+            var offset = bytes.AsSpan(12 + (i * 16) + 8);
+            BinaryPrimitives.WriteUInt32BigEndian(offset, BinaryPrimitives.ReadUInt32BigEndian(offset) + (uint)shift);
+        }
+
+        for (var i = 0; i < tables.Length; i++)
+        {
+            var record = bytes.AsSpan(directorySize + (i * 16));
+            Encoding.ASCII.GetBytes(tables[i].Tag, record);
+            BinaryPrimitives.WriteUInt32BigEndian(record[8..], (uint)offsets[i]);
+            BinaryPrimitives.WriteUInt32BigEndian(record[12..], (uint)tables[i].Data.Length);
+        }
+
+        return bytes;
     }
 
     public static byte[] GeneratePdfAndSave(string testName, TemplateWorkbook workbook, IReportFontResolver? fontResolver = null)
@@ -104,17 +139,30 @@ internal static partial class TestHelper
         return String.Join(' ', doc.GetPages().Select(static x =>
         {
             var addresses = CellAddress.Matches(x.Text);
-            return addresses.Count == 0 ? "-" : $"{FormatNumbers(addresses, 1)}/{FormatNumbers(addresses, 2)}";
+            return FormatCells(addresses.Select(static x => (GetNumber(x, 1), GetNumber(x, 2))));
         }));
     }
 
     [GeneratedRegex("R([0-9]+)C([0-9]+)")]
     private static partial Regex CellAddress { get; }
 
-    private static string FormatNumbers(IEnumerable<Match> addresses, int group)
+    private static int GetNumber(Match address, int group) => Int32.Parse(address.Groups[group].Value, CultureInfo.InvariantCulture);
+
+    // Rows and columns of the cells filled in the color on every page, counted from the first cell of the page
+    public static string GetFilledCells(byte[] pdfBytes, (double R, double G, double B) color, double width, double height) =>
+        String.Join(' ', Enumerable.Range(1, GetPageCount(pdfBytes)).Select(page => FormatCells(GetFilledRects(pdfBytes, page, color)
+            .Select(x => ((int)Math.Round((x.Y - (MarginDots * PointsPerDot)) / height) + 1, (int)Math.Round((x.X - (MarginDots * PointsPerDot)) / width) + 1)))));
+
+    private static string FormatCells(IEnumerable<(int Row, int Column)> cells)
+    {
+        var list = cells.ToList();
+        return list.Count == 0 ? "-" : $"{FormatNumbers(list.Select(static x => x.Row))}/{FormatNumbers(list.Select(static x => x.Column))}";
+    }
+
+    private static string FormatNumbers(IEnumerable<int> numbers)
     {
         var ranges = new List<(int First, int Last)>();
-        foreach (var number in addresses.Select(x => Int32.Parse(x.Groups[group].Value, CultureInfo.InvariantCulture)).Distinct().Order())
+        foreach (var number in numbers.Distinct().Order())
         {
             if ((ranges.Count > 0) && (ranges[^1].Last == number - 1))
             {
@@ -194,6 +242,27 @@ internal static partial class TestHelper
     // Left, top, width, and height of the clipping rectangles in the same dots
     public static string GetClipPositions(byte[] pdfBytes, int pageNumber = 1) =>
         String.Join(' ', GetClipRects(pdfBytes, pageNumber).Select(FormatRect));
+
+    // Ends, width, and pattern of the stroked lines in the same dots (e.g. "0,755→920,755 8 [24 8]12"), for a page whose content is not compressed
+    public static string GetStrokePositions(byte[] pdfBytes)
+    {
+        var height = GetPageSize(pdfBytes, 1).Height;
+        return String.Join(' ', Stroke.Matches(Encoding.Latin1.GetString(pdfBytes)).Select(x =>
+        {
+            var pattern = String.Join(' ', x.Groups[2].Value.Split(' ').Select(static x => FormatLength(ParsePoints(x))));
+            return $"{FormatPoint(x, 4)}→{FormatPoint(x, 6)} {FormatLength(ParsePoints(x.Groups[1].Value))} [{pattern}]{FormatLength(ParsePoints(x.Groups[3].Value))}";
+        }));
+
+        string FormatPoint(Match match, int group) =>
+            $"{FormatDots(ParsePoints(match.Groups[group].Value))},{FormatDots(height - ParsePoints(match.Groups[group + 1].Value))}";
+    }
+
+    [GeneratedRegex(@"([\d.]+) w 0 J 0 j \[([\d. ]+)\]([\d.]+) d ([\d.]+) ([\d.]+) m ([\d.]+) ([\d.]+) l S")]
+    private static partial Regex Stroke { get; }
+
+    private static double ParsePoints(string value) => Double.Parse(value, CultureInfo.InvariantCulture);
+
+    private static string FormatLength(double points) => FormatDots(points + (MarginDots * PointsPerDot));
 
     private static string FormatRect(ReportRect rect) =>
         $"{FormatDots(rect.X)},{FormatDots(rect.Y)},{FormatDots(rect.Width + (MarginDots * PointsPerDot))},{FormatDots(rect.Height + (MarginDots * PointsPerDot))}";

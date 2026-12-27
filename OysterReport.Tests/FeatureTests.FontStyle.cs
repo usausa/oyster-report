@@ -207,7 +207,7 @@ public sealed partial class FeatureTests
     }
 
     [Theory]
-    [InlineData(0, "あ@16,254 い@109,254 あ@18.9,254 い@111.9,254")]
+    [InlineData(0, "あ@16,254 い@108,254 あ@18.9,254 い@110.9,254")]
     [InlineData(90, "あ@885,263 い@885,170 あ@887.9,263 い@887.9,170")]
     public void FontStyleShouldDrawSimulatedBoldTwice(int rotation, string expected)
     {
@@ -222,7 +222,7 @@ public sealed partial class FeatureTests
         // Act
         var pdfBytes = GenerateTextPdf($"{nameof(FontStyleShouldDrawSimulatedBoldTwice)}_{rotation}", stream);
 
-        // Assert: each letter is one dot wider
+        // Assert: each letter is one dot wider, and 92 dots are shrunk by one dot unless the text is rotated
         Assert.Equal(expected, TestHelper.GetLetterPositions(pdfBytes));
     }
 
